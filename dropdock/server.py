@@ -111,10 +111,15 @@ document.getElementById('p').onchange = (e) => {
     for (const j of jobs) {
       const st = j.d.querySelector('.s');
       let r = null, body = null;
-      try { body = new Uint8Array(await sampleBlob(j.f).arrayBuffer()); j.fp = cyrb53(body); } catch (err) { j.fp = ''; }
-      for (let t = 0; t < 5 && !r; t++) {
-        try { r = await call('/check?' + q({name: j.f.name, size: j.f.size}), {method: 'POST', body: body || sampleBlob(j.f)}); }
-        catch (err) { st.innerHTML = '<span class="e">check failed, retrying...</span>'; await sleep(2000); }
+      try { body = new Uint8Array(await sampleBlob(j.f).arrayBuffer()); j.fp = cyrb53(body); }
+      catch (err) {
+        // Some browsers (Safari with files over 4 GB) can't read parts of the file: skip the check, don't
+        // send a body the browser can't read (that only makes the connection drop).
+        j.fp = ''; log('could not read samples of ' + j.f.name + ': ' + (err.name || '') + ' ' + (err.message || err));
+      }
+      for (let t = 0; t < 5 && !r && body; t++) {
+        try { r = await call('/check?' + q({name: j.f.name, size: j.f.size}), {method: 'POST', body: body}); }
+        catch (err) { log('check failed: ' + err.message); st.innerHTML = '<span class="e">check failed, retrying...</span>'; await sleep(2000); }
       }
       if (r && r.dup) {
         j.d.querySelector('i').style.width = '100%';
@@ -139,6 +144,23 @@ async function call(path, opts) {
   }
   return r.json();
 }
+// One piece over XMLHttpRequest, because fetch can't report upload progress: on a slow link a 16 MB piece
+// takes minutes, and without progress the page looks stuck at 0 MB/s.
+function putPiece(path, body, onProgress) {
+  return new Promise((resolve, reject) => {
+    const x = new XMLHttpRequest();
+    x.open('PUT', '/' + KEY + path);
+    x.upload.onprogress = (e) => onProgress(e.loaded);
+    x.onload = () => {
+      let j = null;
+      try { j = JSON.parse(x.responseText); } catch (e) {}
+      if (x.status >= 200 && x.status < 300 && j) return resolve(j);
+      const err = new Error(j && j.error || 'HTTP ' + x.status); err.status = x.status; reject(err);
+    };
+    x.onerror = x.ontimeout = x.onabort = () => { const err = new Error('network error'); err.status = 0; reject(err); };
+    x.send(body);
+  });
+}
 async function run() {
   running = true;
   while (queue.length) { const j = queue.shift(); await send(j.f, j.d, j.fp); }
@@ -161,25 +183,42 @@ async function send(f, d, fp) {
     }
     if (s.done) return finish(s.note);
     const CH = s.chunk, total = s.total, todo = s.missing.slice();
-    let have = total - todo.length, errs = 0, result = null;
-    const base = have, t0 = Date.now();
+    let have = total - todo.length, errs = 0, result = null, sentDone = 0;
+    const flying = {};  // piece index -> bytes of it sent so far
+    const t0 = Date.now();
     const show = () => {
-      const pct = have / total * 100, rate = (have - base) * CH / Math.max((Date.now() - t0) / 1000, 0.001);
-      bar.style.width = pct.toFixed(1) + '%';
-      st.textContent = fmt(Math.min(have * CH, f.size)) + ' / ' + fmt(f.size) + ' - ' + (rate / 1e6).toFixed(1) + ' MB/s' +
-        (rate > 0 ? ' - ' + Math.ceil((total - have) * CH / rate / 60) + ' min left' : '');
+      const inFlight = Object.values(flying).reduce((a, b) => a + b, 0);
+      const bytes = Math.min(have * CH + inFlight, f.size), sent = sentDone + inFlight;
+      const rate = sent / Math.max((Date.now() - t0) / 1000, 0.001);
+      bar.style.width = (bytes / Math.max(f.size, 1) * 100).toFixed(1) + '%';
+      st.textContent = fmt(bytes) + ' / ' + fmt(f.size) + ' - ' + (rate / 1e6).toFixed(1) + ' MB/s' +
+        (rate > 0 ? ' - ' + Math.ceil((f.size - bytes) / rate / 60) + ' min left' : '');
     };
     show();
     const worker = async () => {
       while (todo.length && !result) {
         const i = todo.shift();
+        let buf;
+        // read the piece first: a file the browser can't read is not a network problem and must say so
+        try { buf = await f.slice(i * CH, Math.min((i + 1) * CH, f.size)).arrayBuffer(); }
+        catch (err) {
+          log('could not read piece ' + i + ' of ' + f.name + ': ' + (err.name || '') + ' ' + (err.message || err));
+          result = {fatal: 'this browser could not read the file (' + (err.name || err) + '). ' +
+                    (/Safari/.test(navigator.userAgent) && !/Chrome/.test(navigator.userAgent)
+                     ? 'Safari fails on files over 4 GB: open this link in Chrome or Firefox instead.' : 'Try another browser.')};
+          break;
+        }
         try {
-          const r = await call('/put?' + q({...id, index: i}), {method: 'PUT', body: f.slice(i * CH, Math.min((i + 1) * CH, f.size))});
+          flying[i] = 0;
+          const r = await putPiece('/put?' + q({...id, index: i}), buf, (n) => { flying[i] = n; show(); });
+          delete flying[i]; sentDone += buf.byteLength;
           errs = 0; have = Math.max(have, r.have_chunks ?? have + 1); show();
           if (r.done) result = r;
         } catch (err) {
+          delete flying[i];
           if (err.status === 400 || err.status === 500 || err.status === 507) { result = {fatal: err.message}; break; }
           todo.push(i); errs++;
+          if (errs === 1 || errs % 10 === 0) log('piece ' + i + ' failed: ' + err.message + ' (' + errs + ')');
           st.innerHTML = '<span class="e">connection lost, retrying (' + errs + ')...</span>';
           await sleep(Math.min(30000, 1000 * errs));
         }
@@ -343,6 +382,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def log_message(self, fmt, *a):
         pass
+
+    def handle(self):
+        # a device that drops the connection mid-request (reload, sleep, browser read error) is routine:
+        # one log line instead of a traceback
+        try:
+            super().handle()
+        except (ConnectionError, TimeoutError) as e:
+            say("connection from", self.client_address[0], "dropped:", type(e).__name__)
 
     def _json(self, obj, code=200, close=False):
         b = json.dumps(obj).encode()
