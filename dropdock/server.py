@@ -78,6 +78,7 @@ const fmt = (b) => b > 1e9 ? (b / 1e9).toFixed(2) + ' GB' : (b / 1e6).toFixed(0)
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 const bad = (el, text) => { el.innerHTML = '<span class="e"></span>'; el.firstChild.textContent = text; };
 let queue = [], running = false, checking = Promise.resolve();
+const streamed = new WeakSet();  // files that must be read through File.stream() (see send)
 // Same sample positions as the server: N blocks of L bytes spread evenly over the file (whole file if small).
 const N = 12, L = 65536;
 // A 64-bit fingerprint of the sampled blocks: tells two different files with the same name and size apart.
@@ -203,25 +204,75 @@ async function send(f, d, fp) {
       log('still waiting on ' + f.name + ': ' + reading + ' piece(s) being read, ' + Object.keys(flying).length +
           ' being sent (' + fmt(Object.values(flying).reduce((a, b) => a + b, 0)) + ' of them sent)');
     }, 60000);
-    const worker = async () => {
-      while (todo.length && !result) {
+    // Where the next piece comes from. Normally each piece is read on its own with File.slice, so 4 can be
+    // read at once and a resume reads only what is missing. Safari can fail those reads on files over 4 GB
+    // (NotReadableError), yet still read the same file front to back with File.stream(): when a slice read
+    // fails, this file switches to one sequential stream that skips the pieces the computer already has.
+    const need = new Set(todo), retry = [];
+    let next = null;  // set once this file reads through a stream
+    const useStream = () => {
+      if (next) return;
+      streamed.add(f);
+      todo.length = 0;
+      const reader = f.stream().getReader();
+      let index = 0, pending = [], pendingLen = 0, ended = false, chain = Promise.resolve();
+      const one = async () => {
+        while (true) {
+          if (!need.size) return null;  // nothing left to send: don't read the rest
+          while (pendingLen < CH && !ended) {
+            const r = await reader.read();
+            if (r.done) ended = true; else { pending.push(r.value); pendingLen += r.value.byteLength; }
+          }
+          if (!pendingLen) return null;
+          const n = Math.min(CH, pendingLen), i = index++, keep = need.delete(i);
+          const out = keep ? new Uint8Array(n) : null;
+          for (let off = 0; off < n;) {
+            const c = pending[0], take = Math.min(c.byteLength, n - off);
+            if (keep) out.set(c.subarray(0, take), off);
+            off += take;
+            if (take === c.byteLength) pending.shift(); else pending[0] = c.subarray(take);
+          }
+          pendingLen -= n;
+          if (keep) return {i, buf: out.buffer};
+        }
+      };
+      next = () => (chain = chain.then(one, one));  // one reader: callers take turns
+    };
+    if (streamed.has(f)) useStream();
+    const nextPiece = async () => {
+      if (retry.length) return retry.shift();
+      while (!next && todo.length) {
         const i = todo.shift();
-        let buf;
+        need.delete(i);
+        try { return {i, buf: await f.slice(i * CH, Math.min((i + 1) * CH, f.size)).arrayBuffer()}; }
+        catch (err) {
+          if (!streamed.has(f)) log('could not read piece ' + i + ' of ' + f.name + ' with slice (' + (err.name || '') +
+                                    ' ' + (err.message || err) + '), reading it as a stream instead');
+          need.add(i);
+          useStream();
+        }
+      }
+      return next ? next() : null;
+    };
+    const worker = async () => {
+      while (!result) {
+        let p;
         const trace = traced++ < 4;  // timings for the first pieces show where a slow upload stalls
         const tr = Date.now();
         reading++; show();
         // read the piece first: a file the browser can't read is not a network problem and must say so
-        try { buf = await f.slice(i * CH, Math.min((i + 1) * CH, f.size)).arrayBuffer(); reading--; }
+        try { p = await nextPiece(); reading--; }
         catch (err) {
           reading--;
-          log('could not read piece ' + i + ' of ' + f.name + ': ' + (err.name || '') + ' ' + (err.message || err));
+          log('could not read ' + f.name + ': ' + (err.name || '') + ' ' + (err.message || err));
           result = {fatal: 'this browser could not read the file (' + (err.name || err) + '). ' +
                     (/Safari/.test(navigator.userAgent) && !/Chrome/.test(navigator.userAgent)
-                     ? 'Safari fails on files over 4 GB: open this link in Chrome or Firefox instead.' : 'Try another browser.')};
+                     ? 'Update Safari, or open this link in Chrome or Firefox.' : 'Try another browser.')};
           break;
         }
-        const ts = Date.now();
-        if (trace) log('piece ' + i + ' read in ' + ((ts - tr) / 1000).toFixed(1) + ' s');
+        if (!p || result) break;
+        const i = p.i, buf = p.buf, ts = Date.now();
+        if (trace) log('piece ' + i + ' read in ' + ((ts - tr) / 1000).toFixed(1) + ' s' + (next ? ' (stream)' : ''));
         try {
           flying[i] = 0;
           const r = await putPiece('/put?' + q({...id, index: i}), buf, (n) => { flying[i] = n; show(); });
@@ -232,7 +283,7 @@ async function send(f, d, fp) {
         } catch (err) {
           delete flying[i];
           if (err.status === 400 || err.status === 500 || err.status === 507) { result = {fatal: err.message}; break; }
-          todo.push(i); errs++;
+          retry.push(p); errs++;  // keep the bytes: a streamed piece can't be read again
           if (errs === 1 || errs % 10 === 0) log('piece ' + i + ' failed: ' + err.message + ' (' + errs + ')');
           st.innerHTML = '<span class="e">connection lost, retrying (' + errs + ')...</span>';
           await sleep(Math.min(30000, 1000 * errs));

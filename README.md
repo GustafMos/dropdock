@@ -62,7 +62,7 @@ The server prints one link per network address of the computer. Open the one tha
 ## Tips
 
 - **Phones: use Chrome or Samsung Internet.** Firefox for Android copies every picked file into its own storage before the page can read it, which freezes on big files. The page warns you if it sees Firefox on Android.
-- **Mac: use Chrome or Firefox for files over 4 GB.** Safari can't read parts of very large files; the page says so if that happens.
+- **Safari and files over 4 GB.** Safari can fail to read pieces of very large files on their own; the page then reads the file front to back instead, which works in current Safari. If even that fails, the page says so: update Safari, or use Chrome or Firefox.
 - **Over Tailscale from far away** the connection may be relayed and slow. Progress now updates while each 16 MB piece is sent, so a slow link no longer looks stuck. Don't reload while it runs: pieces still in flight are lost.
 - **Keep the screen on** while a big upload runs. Phones slow down or pause background tabs.
 - **Wired is much faster.** A USB-C Ethernet adapter on the phone beats Wi-Fi by a wide margin, and dropdock can use it.
