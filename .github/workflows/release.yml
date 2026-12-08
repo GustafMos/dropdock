@@ -44,7 +44,7 @@ jobs:
           python -m pip install pyinstaller
       - name: Build
         run: >
-          pyinstaller --noconfirm --clean --windowed --name dropdock
+          pyinstaller --noconfirm --clean --windowed --name dropdock --paths .
           --osx-bundle-identifier com.gustafmos.dropdock
           packaging/entry.py
       - name: Smoke test
