@@ -1,9 +1,12 @@
 name: release
-# Push a tag like v0.2.0 to build installers for Windows, macOS and Linux and publish them as a GitHub
-# release. Every build is started and sent a file before anything is published.
+# Push a tag like v0.2.0 (or create a release with that tag on GitHub) to build installers for Windows,
+# macOS and Linux and attach them to the release. Every build is started and sent a file before anything
+# is published. Pushes to main that touch the app only build and test, so a broken build shows up early.
 on:
   push:
     tags: ["v*"]
+    branches: [main]
+    paths: ["dropdock/**", "packaging/**", ".github/workflows/release.yml"]
   workflow_dispatch:   # build only, no release
 
 permissions:
@@ -110,5 +113,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           ls -l release
-          gh release create "$GITHUB_REF_NAME" release/* --title "dropdock ${GITHUB_REF_NAME#v}" \
-            --notes-file packaging/release-notes.md --generate-notes
+          tag="$GITHUB_REF_NAME"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            # made by hand on GitHub: add the files and the download table to it
+            gh release upload "$tag" release/* --clobber
+            gh release view "$tag" --json body -q .body > old-notes.md
+            if ! grep -q "## Download" old-notes.md; then
+              { cat packaging/release-notes.md; echo; cat old-notes.md; } > notes.md
+              gh release edit "$tag" --notes-file notes.md
+            fi
+          else
+            gh release create "$tag" release/* --title "dropdock ${tag#v}" \
+              --notes-file packaging/release-notes.md --generate-notes
+          fi
