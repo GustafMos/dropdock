@@ -391,10 +391,14 @@ class App:
         allow = list(self.cfg["allowed"])
         if self.whole.get():
             allow += self.lans
-        py = sys.executable
-        if WINDOWS and py.lower().endswith("pythonw.exe"):
-            py = py[:-len("pythonw.exe")] + "python.exe"
-        cmd = [py, "-u", SERVER, "--port", str(self.cfg["port"]), "--dest", self.cfg["dest"],
+        if getattr(sys, "frozen", False):  # installed app: the same executable runs the server ("dropdock serve")
+            start = [sys.executable, "serve"]
+        else:
+            py = sys.executable
+            if WINDOWS and py.lower().endswith("pythonw.exe"):
+                py = py[:-len("pythonw.exe")] + "python.exe"
+            start = [py, "-u", SERVER]
+        cmd = start + ["--port", str(self.cfg["port"]), "--dest", self.cfg["dest"],
                "--key", self.cfg["key"], "--library", self.cfg["library"] or "none"]
         for b in [ip for ip, _ in self.own] or ["0.0.0.0"]:
             cmd += ["--bind", b]

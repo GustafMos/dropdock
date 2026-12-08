@@ -19,7 +19,9 @@ AirDrop, Taildrop, Nearby Share and the cloud tend to fail on the files that mat
 
 ## Install
 
-You need Python 3.10 or newer on the receiving computer.
+**Easiest:** download the installer for the receiving computer from the [latest release](https://github.com/GustafMos/dropdock/releases/latest): Windows setup, Mac `.dmg` (Apple chip or Intel), Linux `.deb` or `.tar.gz`. Nothing else is needed, not even Python. The apps aren't signed yet, so the first start shows a warning; the release page says how to get past it.
+
+**With Python** (3.10 or newer):
 
 ```
 pip install git+https://github.com/GustafMos/dropdock
@@ -83,6 +85,8 @@ The page is a single HTML file served by the Python script:
 - `PUT /put?index=N`: one piece. The server writes it at its offset in `.partial/<name>.<size>.part` and records it in a small JSON sidecar. When the last piece arrives, the file is moved into place.
 
 ## Development
+
+Releases: bump `__version__` in `dropdock/server.py`, then push a matching tag (`git tag v0.2.0 && git push origin v0.2.0`). The release workflow builds and tests the installers on every platform and publishes them.
 
 ```
 python -m venv .venv
