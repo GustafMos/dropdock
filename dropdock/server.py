@@ -183,34 +183,49 @@ async function send(f, d, fp) {
     }
     if (s.done) return finish(s.note);
     const CH = s.chunk, total = s.total, todo = s.missing.slice();
-    let have = total - todo.length, errs = 0, result = null, sentDone = 0;
+    let have = total - todo.length, errs = 0, result = null, sentDone = 0, reading = 0, traced = 0;
     const flying = {};  // piece index -> bytes of it sent so far
     const t0 = Date.now();
+    log('sending ' + f.name + ': ' + todo.length + ' of ' + total + ' pieces missing');
     const show = () => {
       const inFlight = Object.values(flying).reduce((a, b) => a + b, 0);
       const bytes = Math.min(have * CH + inFlight, f.size), sent = sentDone + inFlight;
       const rate = sent / Math.max((Date.now() - t0) / 1000, 0.001);
       bar.style.width = (bytes / Math.max(f.size, 1) * 100).toFixed(1) + '%';
       st.textContent = fmt(bytes) + ' / ' + fmt(f.size) + ' - ' + (rate / 1e6).toFixed(1) + ' MB/s' +
-        (rate > 0 ? ' - ' + Math.ceil((f.size - bytes) / rate / 60) + ' min left' : '');
+        (rate > 0 ? ' - ' + Math.ceil((f.size - bytes) / rate / 60) + ' min left' : '') +
+        (reading && !inFlight ? ' - reading the file...' : '');
     };
     show();
+    // if nothing moves for a minute, say so on the page and in the receiver's log
+    const watch = setInterval(() => {
+      if (result) return clearInterval(watch);
+      log('still waiting on ' + f.name + ': ' + reading + ' piece(s) being read, ' + Object.keys(flying).length +
+          ' being sent (' + fmt(Object.values(flying).reduce((a, b) => a + b, 0)) + ' of them sent)');
+    }, 60000);
     const worker = async () => {
       while (todo.length && !result) {
         const i = todo.shift();
         let buf;
+        const trace = traced++ < 4;  // timings for the first pieces show where a slow upload stalls
+        const tr = Date.now();
+        reading++; show();
         // read the piece first: a file the browser can't read is not a network problem and must say so
-        try { buf = await f.slice(i * CH, Math.min((i + 1) * CH, f.size)).arrayBuffer(); }
+        try { buf = await f.slice(i * CH, Math.min((i + 1) * CH, f.size)).arrayBuffer(); reading--; }
         catch (err) {
+          reading--;
           log('could not read piece ' + i + ' of ' + f.name + ': ' + (err.name || '') + ' ' + (err.message || err));
           result = {fatal: 'this browser could not read the file (' + (err.name || err) + '). ' +
                     (/Safari/.test(navigator.userAgent) && !/Chrome/.test(navigator.userAgent)
                      ? 'Safari fails on files over 4 GB: open this link in Chrome or Firefox instead.' : 'Try another browser.')};
           break;
         }
+        const ts = Date.now();
+        if (trace) log('piece ' + i + ' read in ' + ((ts - tr) / 1000).toFixed(1) + ' s');
         try {
           flying[i] = 0;
           const r = await putPiece('/put?' + q({...id, index: i}), buf, (n) => { flying[i] = n; show(); });
+          if (trace) log('piece ' + i + ' sent in ' + ((Date.now() - ts) / 1000).toFixed(1) + ' s');
           delete flying[i]; sentDone += buf.byteLength;
           errs = 0; have = Math.max(have, r.have_chunks ?? have + 1); show();
           if (r.done) result = r;
@@ -225,6 +240,7 @@ async function send(f, d, fp) {
       }
     };
     await Promise.all(Array.from({length: PAR}, worker));
+    clearInterval(watch);
     if (result && result.fatal) { bad(st, result.fatal + ' - pick the file again to retry'); return; }
     if (result) return finish(result.note);
     // otherwise ask the server again what is still missing
