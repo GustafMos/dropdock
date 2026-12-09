@@ -118,3 +118,32 @@ def test_arp_parsing(monkeypatch):
     assert L.arp_neighbours("192.168.1.20")[0] == "192.168.1.1"
     monkeypatch.setattr(L, "run", lambda cmd, timeout=10: mac)
     assert L.arp_neighbours("192.168.1.20") == ["192.168.1.1"]
+
+
+def test_old_mac_tk_is_refused_before_a_window_opens(monkeypatch, capsys):
+    from dropdock import launcher as L
+    monkeypatch.setattr(L, "MAC", True)
+    monkeypatch.setattr(L.tk, "TkVersion", 8.5)
+    monkeypatch.setattr(L.tk, "Tk", lambda *a, **k: pytest.fail("opened a window with Tk 8.5"))
+    assert L.main() == 1
+    err = capsys.readouterr().err
+    assert "Tk 8.5" in err and "python.org" in err and "dropdock serve" in err
+
+
+def test_new_tk_is_fine(monkeypatch):
+    from dropdock import launcher as L
+    monkeypatch.setattr(L, "MAC", True)
+    monkeypatch.setattr(L.tk, "TkVersion", 8.6)
+    assert L.old_mac_tk() is None
+    monkeypatch.setattr(L.tk, "TkVersion", 9.0)
+    assert L.old_mac_tk() is None
+
+
+def test_status_colours_follow_mac_dark_mode(root, tmp_path, monkeypatch):
+    from dropdock import launcher as L
+    monkeypatch.setattr(L, "CFG", str(tmp_path / "launcher.json"))
+    monkeypatch.setattr(L, "local_addresses", lambda: [])
+    monkeypatch.setattr(L, "mac_dark", lambda r: True)
+    app = L.App(root, scan=False)
+    assert str(app.state.cget("foreground")) == L.DARK["stopped"]
+    assert str(app.status.cget("foreground")) == L.DARK["hint"]

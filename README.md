@@ -27,6 +27,8 @@ AirDrop, Taildrop, Nearby Share and the cloud tend to fail on the files that mat
 pip install git+https://github.com/GustafMos/dropdock
 ```
 
+On a Mac, use Python from [python.org](https://www.python.org/downloads/macos/) (or the `.dmg` above). Apple's own `python3` comes with a Tk from 2010 that shows an empty window, so dropdock stops with a message there instead.
+
 Or skip installing: [`dropdock/server.py`](dropdock/server.py) runs on its own (`python server.py --help`).
 
 ## Use it with the window

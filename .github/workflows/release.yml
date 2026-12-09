@@ -40,7 +40,8 @@ jobs:
           fi
       - name: Tools
         run: |
-          python -c "import tkinter; print('Tk', tkinter.TkVersion)"
+          # the app ships this Python's Tk: Apple's Tk 8.5 would give the Mac app an empty window
+          python -c "import tkinter, sys; print('Tk', tkinter.TkVersion); sys.exit(tkinter.TkVersion < 8.6)"
           python -m pip install pyinstaller
       - name: Build
         run: >

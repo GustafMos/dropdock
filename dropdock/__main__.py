@@ -31,8 +31,7 @@ def main(argv=None):
               "       dropdock serve ...  run the server in this terminal (dropdock serve --help)")
         return 0
     from .launcher import main as gui
-    gui()
-    return 0
+    return gui()
 
 
 if __name__ == "__main__":
