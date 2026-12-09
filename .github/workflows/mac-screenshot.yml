@@ -1,0 +1,43 @@
+name: mac-screenshot (temporary, for debugging the blank window)
+on:
+  push:
+    branches: ["claude/**"]
+    paths: ["dropdock/**", "packaging/**", ".github/workflows/mac-screenshot.yml"]
+jobs:
+  shot:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-15-intel]
+        python: ["3.12", "3.13"]
+    runs-on: ${{ matrix.os }}
+    defaults: {run: {shell: bash}}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "${{ matrix.python }}"}
+      - run: |
+          sw_vers; python -VV
+          python -c "import tkinter; r=tkinter.Tk(); print('Tk', r.call('info','patchlevel')); r.destroy()"
+          python -m pip install pyinstaller
+          pyinstaller --noconfirm --clean --windowed --name dropdock --paths . --osx-bundle-identifier com.gustafmos.dropdock packaging/entry.py
+      - name: Screenshots
+        run: |
+          mkdir -p shots
+          for mode in Light Dark; do
+            if [ $mode = Dark ]; then defaults write -g AppleInterfaceStyle Dark; else defaults delete -g AppleInterfaceStyle 2>/dev/null || true; fi
+            # packaged app
+            open -n dist/dropdock.app; sleep 15
+            screencapture -x shots/app-$mode.png || true
+            pkill -f dropdock.app || true; sleep 2
+            # from source
+            python -m dropdock & pid=$!; sleep 15
+            screencapture -x shots/src-$mode.png || true
+            kill $pid || true; sleep 2
+          done
+          ls -l shots
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shots-${{ matrix.os }}-${{ matrix.python }}
+          path: shots/
