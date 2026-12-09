@@ -8,8 +8,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, macos-15-intel]
-        python: ["3.12"]
+        os: [macos-latest]
+        python: ["3.12", "3.13"]
     runs-on: ${{ matrix.os }}
     defaults: {run: {shell: bash}}
     steps:
@@ -25,13 +25,9 @@ jobs:
         run: |
           mkdir -p shots
           for mode in Dark Light; do
-            d=$([ $mode = Dark ] && echo true || echo false)
-            timeout 20 osascript -e "tell application \"System Events\" to tell appearance preferences to set dark mode to $d" || echo "osascript failed"
-            defaults read -g AppleInterfaceStyle || true
-            open -n dist/dropdock.app
-            for t in 3 8 20 40; do sleep $([ $t = 3 ] && echo 3 || echo 10); screencapture -x shots/app-$mode-$t.png || true; done
-            timeout 10 osascript -e 'tell application "dropdock" to activate' || true; sleep 2
-            screencapture -x shots/app-$mode-activated.png || true
+            open -n dist/dropdock.app --args -AppleInterfaceStyle $mode
+            sleep 4; timeout 10 osascript -e 'tell application "dropdock" to activate' || true
+            for t in 5 15 40; do sleep $([ $t = 5 ] && echo 1 || echo 10); screencapture -x shots/app-$mode-$t.png || true; done
             pkill -f dropdock.app || true; sleep 3
           done
           ls -l shots
