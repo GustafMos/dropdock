@@ -31,6 +31,39 @@ WINDOWS = sys.platform == "win32"
 NOWIN = 0x08000000 if WINDOWS else 0  # CREATE_NO_WINDOW
 TAILNET = ipaddress.ip_network("100.64.0.0/10")
 CHECK = "\u2714"
+MAC = sys.platform == "darwin"
+
+# Text colours. On a Mac in dark mode the light-theme greys and dark red/green are hard to read on the dark
+# window, so the window swaps to these lighter ones there (see App.__init__).
+LIGHT = {"hint": "#666", "stopped": "#a00", "running": "#080"}
+DARK = {"hint": "#a0a0a0", "stopped": "#ff6b6b", "running": "#4cd964"}
+
+
+def mac_dark(root):
+    """True if this window is drawn in macOS dark mode."""
+    if not MAC:
+        return False
+    try:
+        return bool(int(root.tk.call("::tk::unsupported::MacWindowStyle", "isdark", root)))
+    except (tk.TclError, ValueError):
+        return False
+
+
+def old_mac_tk():
+    """A message if this Python's Tk can't draw the window on a Mac, else None.
+
+    Apple's own Python (/usr/bin/python3, from the Xcode command line tools) and Pythons built against it use
+    Apple's Tk 8.5, last updated in 2010. On current macOS it opens an empty window (nothing but a scrollbar
+    or two) or aborts at startup, so say what to do instead of showing that."""
+    if MAC and tk.TkVersion < 8.6:
+        return ("dropdock can't show its window with this Python: it uses Apple's old Tk %s, which draws an "
+                "empty window on current macOS.\n\n"
+                "Use one of these instead:\n"
+                "  - the Mac app (.dmg) from https://github.com/GustafMos/dropdock/releases/latest\n"
+                "  - Python from https://www.python.org/downloads/macos/ (it comes with a working Tk), then\n"
+                "    pip install git+https://github.com/GustafMos/dropdock\n"
+                "  - or no window at all: dropdock serve --help\n" % tk.TkVersion)
+    return None
 
 
 def config_path():
@@ -215,6 +248,7 @@ class App:
         self.root, self.cfg = root, load_cfg()
         self.proc, self.q, self.asked = None, queue.Queue(), set()
         self.own = local_addresses()
+        self.fg = DARK if mac_dark(root) else LIGHT
         root.title("dropdock")
         root.geometry("760x640")
         root.minsize(640, 520)
@@ -229,7 +263,7 @@ class App:
         self._folder_row(f, "Skip files already in:", self.lib, 1)
         ttk.Label(f, text="Files this computer already has anywhere in that folder are marked \"already there\" "
                           "instead of being sent again. Leave empty to turn this off.",
-                  foreground="#666", wraplength=560).grid(row=2, column=1, columnspan=2, sticky="w")
+                  foreground=self.fg["hint"], wraplength=560).grid(row=2, column=1, columnspan=2, sticky="w")
         f.columnconfigure(1, weight=1)
 
         f = ttk.LabelFrame(root, text="2. Which devices may send files?")
@@ -258,7 +292,7 @@ class App:
                         text="Allow any device on my local network (%s) - it still needs the link"
                         % ", ".join(self.lans or ["none found"])).grid(row=2, column=0, columnspan=4,
                                                                       sticky="w", padx=4)
-        self.status = ttk.Label(f, text="Click a row to tick or untick it.", foreground="#666")
+        self.status = ttk.Label(f, text="Click a row to tick or untick it.", foreground=self.fg["hint"])
         self.status.grid(row=3, column=0, columnspan=4, sticky="w", padx=4)
         f.columnconfigure(0, weight=1)
         f.rowconfigure(0, weight=1)
@@ -274,14 +308,14 @@ class App:
         self.port = tk.StringVar(value=str(self.cfg["port"]))
         ttk.Entry(f, textvariable=self.port, width=6).pack(side="left")
         ttk.Button(f, text="New link", command=self.new_key).pack(side="left", padx=8)
-        self.state = ttk.Label(f, text="Stopped", foreground="#a00")
+        self.state = ttk.Label(f, text="Stopped", foreground=self.fg["stopped"])
         self.state.pack(side="left", padx=8)
 
         f = ttk.LabelFrame(root, text="3. Open this link on the other device")
         f.pack(fill="x", **pad)
         self.links = ttk.Frame(f)
         self.links.pack(fill="x")
-        ttk.Label(self.links, text="(press Start)", foreground="#666").pack(anchor="w", padx=4)
+        ttk.Label(self.links, text="(press Start)", foreground=self.fg["hint"]).pack(anchor="w", padx=4)
 
         f = ttk.LabelFrame(root, text="Log")
         f.pack(fill="both", expand=True, **pad)
@@ -427,7 +461,7 @@ class App:
         self.write("--- started %s" % time.strftime("%H:%M:%S"))
         threading.Thread(target=self.reader, args=(self.proc,), daemon=True).start()
         self.go.configure(text="Stop")
-        self.state.configure(text="Running", foreground="#080")
+        self.state.configure(text="Running", foreground=self.fg["running"])
         for w in self.links.winfo_children():
             w.destroy()
 
@@ -445,7 +479,7 @@ class App:
             except subprocess.TimeoutExpired:
                 p.kill()
         self.go.configure(text="Start")
-        self.state.configure(text="Stopped", foreground="#a00")
+        self.state.configure(text="Stopped", foreground=self.fg["stopped"])
 
     def restart(self):
         self.stop()
@@ -501,7 +535,7 @@ class App:
                                    "port." % msg[1])
                         self.proc = None
                         self.go.configure(text="Start")
-                        self.state.configure(text="Stopped", foreground="#a00")
+                        self.state.configure(text="Stopped", foreground=self.fg["stopped"])
         except queue.Empty:
             pass
         self.root.after(200, self.pump)
@@ -522,6 +556,10 @@ class App:
 
 
 def main():
+    problem = old_mac_tk()
+    if problem:  # check before tk.Tk(): Apple's Tk can abort the whole process while starting
+        sys.stderr.write(problem)
+        return 1
     if WINDOWS:
         try:
             from ctypes import windll
@@ -531,7 +569,8 @@ def main():
     root = tk.Tk()
     App(root)
     root.mainloop()
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
