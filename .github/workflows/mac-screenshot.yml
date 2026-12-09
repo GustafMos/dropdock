@@ -20,15 +20,15 @@ jobs:
           sw_vers; python -VV
           python -c "import tkinter; r=tkinter.Tk(); print('Tk', r.call('info','patchlevel')); r.destroy()"
           python -m pip install pyinstaller
-          pyinstaller --noconfirm --clean --windowed --name dropdock --paths . --osx-bundle-identifier com.gustafmos.dropdock packaging/entry.py
+          pip install -e . && true || pyinstaller --noconfirm --clean --windowed --name dropdock --paths . --osx-bundle-identifier com.gustafmos.dropdock packaging/entry.py
       - name: Screenshots
         run: |
           mkdir -p shots
-          for mode in Dark Light; do
-            open -n dist/dropdock.app --args -AppleInterfaceStyle $mode
-            sleep 4; timeout 10 osascript -e 'tell application "dropdock" to activate' || true
-            for t in 5 15 40; do sleep $([ $t = 5 ] && echo 1 || echo 10); screencapture -x shots/app-$mode-$t.png || true; done
-            pkill -f dropdock.app || true; sleep 3
+          for mode in darkaqua aqua; do
+            python .github/debug/dark_probe.py $mode & pid=$!
+            sleep 4; screencapture -x shots/src-$mode-4.png || true
+            sleep 4; screencapture -x shots/src-$mode-8.png || true
+            wait $pid || true
           done
           ls -l shots
           for f in shots/*.png; do
