@@ -36,6 +36,10 @@ jobs:
             kill $pid || true; sleep 2
           done
           ls -l shots
+          for f in shots/*.png; do
+            sips -Z 900 -s format jpeg -s formatOptions 45 "$f" --out "${f%.png}.jpg" >/dev/null
+            echo "=====BEGIN $f"; base64 -i "${f%.png}.jpg" | tr -d '\n'; echo; echo "=====END"
+          done
       - uses: actions/upload-artifact@v4
         if: always()
         with:
