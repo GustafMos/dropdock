@@ -1,11 +1,22 @@
 name: tests
-on: [push, pull_request]
+# Every change is tested on Linux and Windows. GitHub's Macs are often all taken, and a job that gets none is
+# reported as failed, so Macs only test releases (release.yml calls this) and runs started by hand.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      mac: {description: Test on Macs too, type: boolean, default: true}
+  workflow_call:
+    inputs:
+      mac: {type: boolean, default: false}
 jobs:
   test:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: ${{ fromJSON(inputs.mac && '["ubuntu-latest", "windows-latest", "macos-latest"]' || '["ubuntu-latest", "windows-latest"]') }}
         python: ["3.10", "3.13"]
     runs-on: ${{ matrix.os }}
     steps:
