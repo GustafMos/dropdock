@@ -147,6 +147,45 @@ function sampleBlob(f) {
   for (let i = 0; i < N; i++) { const o = Math.floor(i * (f.size - L) / (N - 1)); parts.push(f.slice(o, o + L)); }
   return new Blob(parts);
 }
+// Reading part of a picked file. Blob.arrayBuffer() is the fast way, but Safari can refuse it on parts of
+// files over 4 GB (NotReadableError) while another way of reading the same bytes still works. Try each way in
+// turn, remember per file the first one that works, and log it: the receiver's log then says what this
+// browser can do. When none works, the caller falls back to reading the whole file front to back.
+const READERS = [
+  ['arrayBuffer', (b) => b.arrayBuffer()],
+  ['stream', async (b) => {
+    const out = new Uint8Array(b.size), rd = b.stream().getReader();
+    for (let off = 0; ;) {
+      const r = await rd.read();
+      if (r.done) { if (off !== b.size) throw new DOMException('short read', 'NotReadableError'); return out.buffer; }
+      out.set(r.value, off); off += r.value.byteLength;
+    }
+  }],
+  ['FileReader', (b) => new Promise((res, rej) => {
+    const fr = new FileReader();
+    fr.onload = () => res(fr.result);
+    fr.onerror = () => rej(fr.error || new DOMException('read failed', 'NotReadableError'));
+    fr.readAsArrayBuffer(b);
+  })],
+];
+const readerOf = new WeakMap(), announced = new WeakMap();  // file -> index into READERS of the way to use
+async function readBlob(f, b) {
+  let err = new DOMException('no way of reading this file works', 'NotReadableError');
+  for (let k = readerOf.get(f) || 0; k < READERS.length; k++) {
+    try {
+      const buf = await READERS[k][1](b);
+      if (k && announced.get(f) !== k) { announced.set(f, k); log('reading ' + f.name + ' with ' + READERS[k][0]); }
+      return buf;
+    } catch (e) {
+      err = e;
+      if ((readerOf.get(f) || 0) <= k) {
+        readerOf.set(f, k + 1);
+        log(READERS[k][0] + ' could not read part of ' + f.name + ': ' + (e.name || '') + ' ' + (e.message || e));
+      }
+    }
+  }
+  throw err;
+}
 // ---- what the page shows. A job is one file; files picked as a folder share one card.
 const jobs = [], groups = [], dirty = new Set();
 let painting = false, moved = 0, marks = [];  // marks: [time, bytes sent] of the last seconds, for the speed
@@ -338,7 +377,7 @@ async function check(js) {
 }
 async function checkOne(j) {
   let r = null, body = null;
-  try { body = new Uint8Array(await sampleBlob(j.f).arrayBuffer()); j.fp = cyrb53(body); }
+  try { body = new Uint8Array(await readBlob(j.f, sampleBlob(j.f))); j.fp = cyrb53(body); }
   catch (err) {
     // Some browsers (Safari with files over 4 GB) can't read parts of the file: skip the check, don't
     // send a body the browser can't read (that only makes the connection drop).
@@ -429,10 +468,10 @@ async function send(j) {
       log('still waiting on ' + f.name + ': ' + reading + ' piece(s) being read, ' + Object.keys(flying).length +
           ' being sent (' + fmt(Object.values(flying).reduce((a, b) => a + b, 0)) + ' of them sent)');
     }, 60000);
-    // Where the next piece comes from. Normally each piece is read on its own with File.slice, so 4 can be
-    // read at once and a resume reads only what is missing. Safari can fail those reads on files over 4 GB
-    // (NotReadableError), yet still read the same file front to back with File.stream(): when a slice read
-    // fails, this file switches to one sequential stream that skips the pieces the computer already has.
+    // Where the next piece comes from. Normally each piece is read on its own (readBlob), so 4 can be read at
+    // once and a resume reads only what is missing. If no way of reading a piece works (seen in Safari with
+    // files over 4 GB), this file switches to one sequential File.stream() that skips the pieces the computer
+    // already has: slower, since pieces are then read one after another, but it still gets there.
     const need = new Set(todo), retry = [];
     let next = null;  // set once this file reads through a stream
     const useStream = () => {
@@ -469,10 +508,10 @@ async function send(j) {
       while (!next && todo.length) {
         const i = todo.shift();
         need.delete(i);
-        try { return {i, buf: await f.slice(i * CH, Math.min((i + 1) * CH, f.size)).arrayBuffer()}; }
+        try { return {i, buf: await readBlob(f, f.slice(i * CH, Math.min((i + 1) * CH, f.size)))}; }
         catch (err) {
-          if (!streamed.has(f)) log('could not read piece ' + i + ' of ' + f.name + ' with slice (' + (err.name || '') +
-                                    ' ' + (err.message || err) + '), reading it as a stream instead');
+          if (!streamed.has(f)) log('could not read piece ' + i + ' of ' + f.name + ' any way (' + (err.name || '') +
+                                    ' ' + (err.message || err) + '), reading the whole file front to back instead');
           need.add(i);
           useStream();
         }

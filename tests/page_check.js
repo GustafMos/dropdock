@@ -1,9 +1,10 @@
 // The upload page in headless Chromium. usage: node page_check.js <repoDir> <mode>
-// modes: normal | noslice | slicefrom3 | resume | flaky | nostream (see tests/test_page_browser.py)
+//        [text the receiver's log must contain]
+// modes: normal | nobuffer | nobufferfrom3 | onlyfilestream | resume | flaky | nostream (see tests/test_page_browser.py)
 const { chromium } = require('playwright');
 const { spawn } = require('child_process');
 const fs = require('fs'), path = require('path'), crypto = require('crypto'), os = require('os');
-const [repo, mode] = [process.argv[2], process.argv[3] || 'normal'];
+const [repo, mode, expectLog] = [process.argv[2], process.argv[3] || 'normal', process.argv[4] || ''];
 const CH = 16 << 20;
 (async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dd-'));
@@ -19,16 +20,30 @@ const CH = 16 << 20;
   const page = await browser.newPage();
   const errors = []; page.on('pageerror', e => errors.push(e.message));
   if (mode !== 'normal') await page.addInitScript((mode) => {
-    // simulate Safari: reading slices of the picked file fails (all of them, or from piece 3 on)
-    const CH = 16 << 20, orig = Blob.prototype.arrayBuffer, slice = Blob.prototype.slice;
-    Blob.prototype.slice = function (a, b, c) { const s = slice.call(this, a, b, c); s._off = (this._off || 0) + (a || 0); s._fromFile = this instanceof File || this._fromFile; return s; };
-    Blob.prototype.arrayBuffer = function () {
-      if ((this._fromFile || (mode === 'resume' && this.size === 12 * 65536)) && (mode === 'noslice' || mode === 'resume' || mode === 'nostream' || mode === 'flaky' || this._off >= 3 * CH))
-        return Promise.reject(new DOMException('The I/O read operation failed.', 'NotReadableError'));
-      return orig.call(this);
+    // Simulate Safari's read failures on big files. "part" = a slice of the picked file (or, in resume mode,
+    // the duplicate-check samples built from slices), as opposed to the whole File.
+    const CH = 16 << 20, slice = Blob.prototype.slice, buf = Blob.prototype.arrayBuffer, stream = Blob.prototype.stream;
+    const fail = () => new DOMException('The I/O read operation failed.', 'NotReadableError');
+    Blob.prototype.slice = function (a, b, c) {
+      const s = slice.call(this, a, b, c); s._off = (this._off || 0) + (a || 0); s._part = true; return s;
     };
-    if (mode === 'nostream') Blob.prototype.stream = function () {
-      return new ReadableStream({pull(c) { c.error(new DOMException('The I/O read operation failed.', 'NotReadableError')); }});
+    const part = (b) => b._part || (mode === 'resume' && b.size === 12 * 65536);
+    const partsOnlyStream = ['onlyfilestream', 'resume', 'flaky', 'nostream'].includes(mode);
+    Blob.prototype.arrayBuffer = function () {
+      if (part(this) && (mode !== 'nobufferfrom3' || this._off >= 3 * CH)) return Promise.reject(fail());
+      return buf.call(this);
+    };
+    Blob.prototype.stream = function () {
+      if ((part(this) && partsOnlyStream) || mode === 'nostream')
+        return new ReadableStream({pull(c) { c.error(fail()); }});
+      return stream.call(this);
+    };
+    const rab = FileReader.prototype.readAsArrayBuffer;
+    FileReader.prototype.readAsArrayBuffer = function (b) {
+      if ((part(b) && partsOnlyStream) || mode === 'nostream') {
+        Object.defineProperty(this, 'error', {value: fail()}); setTimeout(() => this.onerror && this.onerror()); return;
+      }
+      return rab.call(this, b);
     };
     if (mode === 'flaky') {  // the first upload of piece 2 loses its connection
       const send = XMLHttpRequest.prototype.send, open = XMLHttpRequest.prototype.open; let failed = false;
@@ -57,7 +72,9 @@ const CH = 16 << 20;
   const ok = fs.existsSync(out) && crypto.createHash('sha256').update(fs.readFileSync(out)).digest('hex') ===
              crypto.createHash('sha256').update(fs.readFileSync(src)).digest('hex');
   console.log(`[${mode}] page: ${status}\n[${mode}] file identical: ${ok}  js errors: ${errors.length ? errors : 'none'}`);
-  console.log(srvLog.split('\n').filter(l => /browser:.*(read|stream|piece)|complete/.test(l)).slice(0, 12).join('\n'));
+  console.log(srvLog.split('\n').filter(l => /browser:.*(read|stream|piece)|complete/.test(l)).slice(0, 16).join('\n'));
   fs.rmSync(tmp, { recursive: true, force: true });
-  process.exit(ok ? 0 : 1);
+  const logged = !expectLog || srvLog.includes(expectLog);
+  if (!logged) console.log(`[${mode}] receiver log lacks: ${expectLog}`);
+  process.exit(ok && logged ? 0 : 1);
 })();
