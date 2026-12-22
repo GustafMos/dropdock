@@ -92,7 +92,7 @@ The page is a single HTML file served by the Python script:
 
 ## Development
 
-Releases: bump `__version__` in `dropdock/server.py`, then push a matching tag (`git tag v0.2.0 && git push origin v0.2.0`). The release workflow builds and tests the installers on every platform and publishes them.
+Releases: bump `__version__` in `dropdock/server.py`, then push a matching tag (`git tag v0.2.0 && git push origin v0.2.0`). The release workflow builds and tests the installers on every platform and publishes them. Everyday changes are tested on Windows and Linux only; to test on a Mac as well, start the `tests` workflow by hand under Actions.
 
 ```
 python -m venv .venv
