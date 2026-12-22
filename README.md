@@ -14,7 +14,7 @@ AirDrop, Taildrop, Nearby Share and the cloud tend to fail on the files that mat
 - **Fast.** Four pieces are in flight at once over kept-alive connections. A phone on a USB-C Ethernet adapter reached about 90–99 MB/s on gigabit; Wi-Fi gets whatever the Wi-Fi gives.
 - **Whole folders.** Pick a folder, or drag files and folders onto the page. The folder arrives with its subfolders intact.
 - **No duplicates.** Before uploading, the page asks the computer whether it already has each file. It compares the size and 12 sampled blocks, against the folder the files go to or any other you choose. Files it already has are marked "already there", with a "Send anyway" button. Files under 1 MB inside a folder are only skipped if they are already in that same place, so a folder always arrives complete.
-- **Safe to finish.** A file only appears in the folder once every piece has arrived. Partial data waits in `.partial/` until then.
+- **Safe to finish.** A file only appears in the folder once every piece has arrived. Partial data waits in `.partial/` until then. That folder disappears when nothing is left in it; an upload nobody continues for 30 days is deleted the next time dropdock starts.
 - **Locked down.** Only the devices or networks you allow can connect, and every request needs the secret link.
 - **No dependencies.** It's one Python file using only the standard library, plus an optional window to start it.
 

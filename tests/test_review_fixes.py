@@ -27,7 +27,7 @@ def test_same_name_identical_content_is_not_duplicated(srv):
     (dest / "x.bin").write_bytes(b"AAAAA")
     s, r = put(port, "x.bin", b"AAAAA", 0)
     assert r["done"] and r["note"] == "already there"
-    assert sorted(os.listdir(dest)) == [".partial", "x.bin"]
+    assert os.listdir(dest) == ["x.bin"]
 
 
 def test_late_retry_after_rename_does_not_upload_again(srv):
@@ -41,12 +41,13 @@ def test_late_retry_after_rename_does_not_upload_again(srv):
     assert r["done"] and r["note"] == "already there"
     s, st = req(conn(port), "GET", f"/{KEY}/status?" + q("x.bin", len(data), fp="f00d"))
     assert st["done"]
-    assert sorted(os.listdir(dest)) == [".partial", "x (2).bin", "x.bin"]
+    assert sorted(os.listdir(dest)) == ["x (2).bin", "x.bin"]
 
 
 def test_part_without_progress_record_is_not_trusted(srv):
     port, dest, _ = srv
     data = os.urandom(3 * CH)
+    (dest / ".partial").mkdir()
     part = dest / ".partial" / f"z.bin.{len(data)}.part"
     part.write_bytes(b"\0" * (3 * CH))          # e.g. only piece 2 arrived, then the record was lost
     s, st = req(conn(port), "GET", f"/{KEY}/status?" + q("z.bin", len(data)))

@@ -27,7 +27,7 @@ const fs = require('fs'), path = require('path'), os = require('os'), assert = r
     await finished(33);
     for (const [rel, data] of Object.entries(want)) assert.strictEqual(fs.readFileSync(path.join(out, rel), 'utf8'), data, rel);
     assert(!fs.existsSync(path.join(out, 'Trip', '.DS_Store')));
-    assert.deepStrictEqual(fs.readdirSync(path.join(out, '.partial')), []);
+    assert(!fs.existsSync(path.join(out, '.partial')));
     assert.strictEqual(await page.locator('.f').count(), 1);  // one card for the folder
     assert.match(await page.textContent('.f .s'), /33 files saved on box/);
     await page.click('text=Show files');

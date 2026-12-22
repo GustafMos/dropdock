@@ -67,6 +67,7 @@ def test_resumable_parallel_upload(srv):
     port, dest, _ = srv
     data = os.urandom(5 * CH + 12345)          # 6 pieces, last one short
     name, size = "clip.mp4", len(data)
+    (dest / ".partial").mkdir()
     part = dest / ".partial" / f"{name}.{size}.ab12.part"
     part.write_bytes(data[:2 * CH])            # a run that stopped after two pieces
     (dest / ".partial" / f"{name}.{size}.ab12.part.json").write_text(json.dumps({"chunk": CH, "size": size, "done": [0, 1]}))
@@ -93,11 +94,11 @@ def test_resumable_parallel_upload(srv):
     assert r["done"]
     got = (dest / name).read_bytes()
     assert hashlib.sha256(got).digest() == hashlib.sha256(data).digest()
-    assert os.listdir(dest / ".partial") == []
+    assert not (dest / ".partial").exists()     # nothing left in it
     # a late retry after the file is finished is harmless
     s, r = put(port, name, data, 1, 'ab12')
     assert r["done"] and r["note"] == "already there"
-    assert (dest / name).read_bytes() == got and os.listdir(dest / ".partial") == []
+    assert (dest / name).read_bytes() == got and not (dest / ".partial").exists()
     assert req(conn(port), "GET", f"/{KEY}/status?" + q(name, size, fp="ab12"))[1]["done"]
 
 
@@ -209,7 +210,7 @@ def test_folder_cannot_leave_the_destination(srv, folder):
     port, dest, _ = srv
     s, r = req(conn(port), "PUT", f"/{KEY}/put?" + q("a.txt", 3, dir=folder, index=0), b"abc")
     assert s == 400
-    assert os.listdir(dest) == [".partial"] and os.listdir(dest / ".partial") == []
+    assert os.listdir(dest) == []
 
 
 def test_safe_dir_cleans_names():

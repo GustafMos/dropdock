@@ -6,7 +6,7 @@ Open the printed link on the other device (phone, laptop, tablet), pick files or
 pieces, 4 at a time, over kept-alive connections. If the connection drops or the tab reloads, pick the same
 files again and only the missing pieces are sent. Partial data lives in <dest>/.partial/<name>.<size>.part
 (plus a .json sidecar listing the pieces that arrived) and is moved to <dest>/<name> only when every piece
-is there. Before uploading, the page asks whether this computer already has the file (same size and 12
+is there. .partial itself is removed when nothing is left in it. Before uploading, the page asks whether this computer already has the file (same size and 12
 sampled blocks) and skips it if so.
 
 Only clients in --allow (IP addresses or networks) may connect, and every request needs the secret key in
@@ -39,6 +39,7 @@ LOCK = threading.Lock()
 SAMPLE_N, SAMPLE_L = 12, 65536
 MAX_SIZE = 1 << 42   # 4 TB per file
 MAX_CONN = 64        # connections served at once
+KEEP_DAYS = 30       # an unfinished upload nobody continued for this long is deleted
 SMALL = 1 << 20      # files in a folder below this size are only skipped if they are already in place
 
 PAGE = r"""<!doctype html><html lang="en"><head><meta charset="utf-8">
@@ -344,7 +345,7 @@ async function checkOne(j) {
     log('could not read samples of ' + j.name + ': ' + (err.name || '') + ' ' + (err.message || err));
   }
   for (let t = 0; t < 5 && !r && body; t++) {
-    try { r = await call('/check?' + q({dir: j.dir, name: j.name, size: j.f.size}), {method: 'POST', body: body}); }
+    try { r = await call('/check?' + q({dir: j.dir, name: j.name, size: j.f.size, fp: j.fp}), {method: 'POST', body: body}); }
     catch (err) {
       if (err.status === 400) break;  // a name it won't take: sending it shows the reason
       log('check failed: ' + err.message); set(j, 'retry', 'check failed, retrying...'); await sleep(2000);
@@ -683,6 +684,86 @@ def save_state(part, size, done):
     os.replace(tmp, part + ".json")
 
 
+# ---- tidying .partial ------------------------------------------------------------------------------------
+_PART = re.compile(r"(.+\.\d+(?:\.[0-9a-f]{1,16})?(?:\.d[0-9a-f]{10})?\.part)(\.json(?:\.tmp)?)?")
+_LITTER = {".ds_store", "thumbs.db", "desktop.ini"}
+
+
+def remove_quietly(*paths):
+    for p in paths:
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+
+
+def drop_part(part):
+    """Forget an unfinished upload."""
+    _states.pop(part, None)
+    _rate.pop(part, None)
+    remove_quietly(part + ".json", part + ".json.tmp", part)
+
+
+def remove_partdir(partdir):
+    """Remove .partial once no upload needs it (it comes back with the next one). Call with LOCK held."""
+    try:
+        left = os.listdir(partdir)
+        if all(f.lower() in _LITTER for f in left):
+            remove_quietly(*(os.path.join(partdir, f) for f in left))
+            os.rmdir(partdir)
+    except OSError:
+        pass
+
+
+def arrived_anyway(part):
+    """True if the file this .part was for is in the destination by now (sent again under another fingerprint,
+    say): same name and size, and the start of every received piece is the same."""
+    m = re.fullmatch(r"(.+?)\.(\d+)(?:\.[0-9a-f]{1,16})?\.part", os.path.basename(part))
+    if not m:
+        return False
+    size, final = int(m.group(2)), os.path.join(os.path.dirname(os.path.dirname(part)), m.group(1))
+    if not os.path.isfile(final) or os.path.getsize(final) != size:
+        return False
+    done = load_state(part, size)
+    with open(part, "rb") as a, open(final, "rb") as b:
+        for i in sorted(done):
+            a.seek(i * CHUNK)
+            b.seek(i * CHUNK)
+            n = min(SAMPLE_L, chunk_len(size, i))
+            if a.read(n) != b.read(n):
+                return False
+    return True
+
+
+def tidy_partdir(partdir, now=None):
+    """At start: delete what can't be resumed (pieces without their record, or the other way round), what is
+    in the destination by now, and uploads nobody continued for KEEP_DAYS. Files dropdock didn't make are
+    left alone."""
+    try:
+        names = os.listdir(partdir)
+    except OSError:
+        return
+    now, freed = now or time.time(), 0
+    for name in sorted({m.group(1) for m in map(_PART.fullmatch, names) if m}):
+        part = os.path.join(partdir, name)
+        try:
+            whole = os.path.exists(part) and os.path.exists(part + ".json")
+            if whole and now - max(os.path.getmtime(part), os.path.getmtime(part + ".json")) < KEEP_DAYS * 86400 \
+                    and not arrived_anyway(part):
+                remove_quietly(part + ".json.tmp")
+                continue
+            size = os.path.getsize(part) if os.path.exists(part) else 0
+        except OSError:
+            continue
+        drop_part(part)
+        if not os.path.exists(part):
+            freed += size
+    if freed:
+        say(f"removed leftovers of uploads that arrived, can't be continued or are over {KEEP_DAYS} days old"
+            f" ({freed / 1e9:.2f} GB)")
+    remove_partdir(partdir)
+
+
 # ---- progress for the window ------------------------------------------------------------------------------
 class Transfers:
     """Every file the senders announced or sent, and how far it is. With --window the changes are printed as
@@ -867,7 +948,14 @@ class Handler(BaseHTTPRequestHandler):
         return None
 
     def _finish(self, name, size, part, final):
-        """Move a complete .part into place. An identical file of the same name -> keep that one.
+        """Move a complete .part into place, then remove .partial if that was the last one."""
+        try:
+            return self._place(name, size, part, final)
+        finally:
+            remove_partdir(self.server.partdir)
+
+    def _place(self, name, size, part, final):
+        """An identical file of the same name -> keep that one.
         A different file of the same name -> save as 'name (2).ext'."""
         _states.pop(part, None)
         _rate.pop(part, None)
@@ -941,6 +1029,7 @@ class Handler(BaseHTTPRequestHandler):
                 done = load_state(part, size)
                 if size == 0 or len(done) == total and os.path.exists(part):
                     if not os.path.exists(part):
+                        os.makedirs(self.server.partdir, exist_ok=True)
                         open(part, "wb").close()
                     note = self._finish(name, size, part, final)
                     tr.end(self.row, "done", note)
@@ -1029,6 +1118,13 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:  # another drive (Windows)
                 rel = os.path.basename(dup)
             self.server.transfers.end(self.row, "skipped", rel)
+            with LOCK:  # pieces of it from an earlier try are not needed any more (unless they still come in)
+                try:
+                    if time.time() - os.path.getmtime(part) > 60:
+                        drop_part(part)
+                        remove_partdir(self.server.partdir)
+                except OSError:
+                    pass
             say(f"skipped (already here): {clean(qs['name'])} == {rel}")
         self._json({"dup": rel})
 
@@ -1082,6 +1178,7 @@ class Handler(BaseHTTPRequestHandler):
                                 self.server.host_label, size / 1e9, free / 1e9)
                             tr.end(self.row, "failed", why)
                             return self._json({"error": why}, 507)
+                        os.makedirs(self.server.partdir, exist_ok=True)
                     with open(part, "r+b" if os.path.exists(part) else "w+b") as fh:
                         fh.seek(index * CHUNK)
                         for b in data:
@@ -1169,7 +1266,6 @@ def local_ipv4():
 def make_servers(binds, port, allow, dest, key, library=None, host_label=None):
     os.makedirs(dest, exist_ok=True)
     partdir = os.path.join(dest, ".partial")
-    os.makedirs(partdir, exist_ok=True)
     nets = [ipaddress.ip_network(x, strict=False) for x in allow]
     lib = Library(library) if library else None
     slots = threading.BoundedSemaphore(MAX_CONN)
@@ -1188,6 +1284,8 @@ def make_servers(binds, port, allow, dest, key, library=None, host_label=None):
         for srv in servers:
             srv.server_close()
         raise
+    with LOCK:  # only now: the port is ours, so no other dropdock of this link is still writing
+        tidy_partdir(partdir)
     return servers
 
 
