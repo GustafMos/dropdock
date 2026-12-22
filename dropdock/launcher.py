@@ -577,6 +577,7 @@ class App:
         for c, t, wd in zip(cols[1:], ("Name", "Address", "Network"), (100, 112, 50)):
             self.tree.heading(c, text=t, anchor="w")
             self.tree.column(c, width=px(wd), minwidth=px(34), stretch=c != "ip")
+        self.tree.bind("<Button-1>", self.toggle)
         self.tree.tag_configure("on", background=self.fg["tick"])
         sb = ttk.Scrollbar(box, orient="vertical", command=self.tree.yview)
         sb.pack(side="right", fill="y")

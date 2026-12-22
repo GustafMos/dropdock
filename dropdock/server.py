@@ -892,6 +892,23 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
         self.end_headers()
         self.wfile.write(b)
+        if close:
+            self._drain()
+
+    def _drain(self):
+        """Read past the body of a refused request. Closing with it unread resets the connection, and the
+        sender may then see "connection lost" instead of the reason."""
+        try:
+            left = int(self.headers.get("Content-Length") or 0)
+            if left > CHUNK:
+                return
+            while left > 0:
+                b = self.rfile.read1(min(left, 1 << 18))
+                if not b:
+                    break
+                left -= len(b)
+        except (OSError, ValueError):
+            pass
 
     def _allowed(self, ip):
         a = ipaddress.ip_address(ip.split("%")[0])

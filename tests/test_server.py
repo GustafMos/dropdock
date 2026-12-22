@@ -213,6 +213,14 @@ def test_folder_cannot_leave_the_destination(srv, folder):
     assert os.listdir(dest) == []
 
 
+def test_refusal_reaches_a_sender_with_a_big_body(srv):
+    """The reason must arrive even though the server doesn't want the piece (closing at once can lose it)."""
+    port, _, _ = srv
+    for _ in range(5):
+        s, r = req(conn(port), "PUT", f"/{KEY}/put?" + q("a.bin", CH, dir="..", index=0), b"x" * CH)
+        assert s == 400 and r["error"] == "bad name"
+
+
 def test_safe_dir_cleans_names():
     assert S.safe_dir("/C:/a\\..\\b/CON/") == "C_/a_.._b/_CON"
 

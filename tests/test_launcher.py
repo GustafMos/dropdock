@@ -122,6 +122,17 @@ def test_a_key_that_starts_with_a_dash_works(root, tmp_path, monkeypatch):
         p.kill()
 
 
+def test_clicking_a_row_ticks_it(root, tmp_path, monkeypatch):
+    L, app = make_app(root, tmp_path, monkeypatch)
+    app.put_row("192.0.2.1", "d", "", False)
+    root.update()
+    for want in (["192.0.2.1"], []):
+        x, y, w, h = app.tree.bbox(app.rows["192.0.2.1"])
+        app.tree.event_generate("<Button-1>", x=x + w // 2, y=y + h // 2)
+        root.update()
+        assert list(app.allowed()) == want
+
+
 def test_check_all_and_uncheck_all(root, tmp_path, monkeypatch):
     L, app = make_app(root, tmp_path, monkeypatch)
     for i in range(3):
