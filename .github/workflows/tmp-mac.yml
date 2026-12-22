@@ -1,0 +1,42 @@
+name: tmp-mac
+on: {push: {branches: [claude/project-thread-q7glmq]}}
+jobs:
+  quit:
+    runs-on: macos-latest
+    strategy: {fail-fast: false, matrix: {ref: [main, claude/project-thread-q7glmq]}}
+    steps:
+      - uses: actions/checkout@v4
+        with: {ref: "${{ matrix.ref }}"}
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - run: |
+          pip -q install pyinstaller
+          cat > ddtest.py <<'PY'
+          import sys
+          if sys.argv[1:2] == ["serve"]:
+              from dropdock.__main__ import main; sys.exit(main())
+          import tkinter as tk
+          from dropdock import launcher as L
+          L.messagebox.askyesno = lambda *a, **k: True
+          L.local_addresses = lambda: [("127.0.0.1", "local network")]
+          r = tk.Tk(); a = L.App(r, scan=False)
+          a.put_row("127.0.0.1", "mac", "", True); r.after(1500, a.start); r.mainloop()
+          PY
+          pyinstaller --noconfirm --windowed --name ddtest --paths . --hidden-import dropdock.server --hidden-import dropdock.launcher ddtest.py >b.log 2>&1 || tail -20 b.log
+          for how in event keys kill; do
+            echo "== $how"
+            open -n dist/ddtest.app; sleep 9
+            osascript -e 'tell application "ddtest" to activate' || true
+            sleep 2
+            echo "before: $(pgrep -f 'ddtest serve' | wc -l) server(s)"
+            [ $how = event ] && { screencapture -x s.png; sips -Z 1100 -s format jpeg -s formatOptions 45 s.png --out s.jpg >/dev/null; }
+            case $how in
+              event) osascript -e 'tell application "ddtest" to quit' ;;
+              keys) osascript -e 'tell application "System Events" to keystroke "q" using command down' ;;
+              kill) pkill -9 -f 'MacOS/ddtest$' ;;
+            esac || true
+            sleep 4
+            echo "after: windows $(pgrep -f 'MacOS/ddtest$' | wc -l), servers $(pgrep -f 'ddtest serve' | wc -l)"
+            pkill -9 -f ddtest || true; sleep 1
+          done
+          echo B64START; base64 -i s.jpg | fold -w 4000; echo B64END
