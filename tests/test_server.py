@@ -17,6 +17,15 @@ KEY = "k3yk3y"
 
 
 @pytest.fixture
+def server(srv):
+    return srv.server
+
+
+class Running(tuple):
+    """(port, dest, library), with the server object as .server"""
+
+
+@pytest.fixture
 def srv(tmp_path):
     """A server on 127.0.0.1 with a random port; yields (port, dest, library)."""
     dest, lib = tmp_path / "dest", tmp_path / "lib"
@@ -25,7 +34,9 @@ def srv(tmp_path):
     s = servers[0]
     threading.Thread(target=s.serve_forever, daemon=True).start()
     S._states.clear()
-    yield s.server_address[1], dest, lib
+    running = Running((s.server_address[1], dest, lib))
+    running.server = s
+    yield running
     s.shutdown()
     s.server_close()
 
@@ -179,3 +190,101 @@ def test_safe_name(raw, expect):
 def test_safe_name_rejects(raw):
     with pytest.raises(ValueError):
         S.safe_name(raw)
+
+
+def test_folder_structure_is_kept(srv):
+    port, dest, _ = srv
+    for folder, data in (("Trip/day 1", b"one"), ("Trip/day 2", b"two")):   # same name and size, two folders
+        qs = q("a.txt", 3, dir=folder, fp="ab", index=0)
+        s, r = req(conn(port), "PUT", f"/{KEY}/put?" + qs, data)
+        assert s == 200 and r["done"] and r["note"] == ""
+    assert (dest / "Trip" / "day 1" / "a.txt").read_bytes() == b"one"
+    assert (dest / "Trip" / "day 2" / "a.txt").read_bytes() == b"two"
+    s, st = req(conn(port), "GET", f"/{KEY}/status?" + q("empty", 0, dir="Trip/new"))
+    assert st["done"] and (dest / "Trip" / "new" / "empty").exists()
+
+
+@pytest.mark.parametrize("folder", ["../up", "a/../../b", "a\\..\\..\\b/..", ".partial", "x/" * 50])
+def test_folder_cannot_leave_the_destination(srv, folder):
+    port, dest, _ = srv
+    s, r = req(conn(port), "PUT", f"/{KEY}/put?" + q("a.txt", 3, dir=folder, index=0), b"abc")
+    assert s == 400
+    assert os.listdir(dest) == [".partial"] and os.listdir(dest / ".partial") == []
+
+
+def test_safe_dir_cleans_names():
+    assert S.safe_dir("/C:/a\\..\\b/CON/") == "C_/a_.._b/_CON"
+
+
+def test_folder_that_cannot_be_made_is_reported_first(srv):
+    port, dest, _ = srv
+    (dest / "Trip").write_bytes(b"a file")
+    s, r = req(conn(port), "GET", f"/{KEY}/status?" + q("a.txt", 3, dir="Trip"))
+    assert s == 400 and "could not make the folder Trip" in r["error"]
+
+
+def test_duplicates_inside_folders(srv):
+    port, dest, lib = srv
+    small, big = b"x = 1", os.urandom(S.SMALL)
+    (lib / "small.py").write_bytes(small)
+    (lib / "big.mov").write_bytes(big)
+
+    def dup(name, data, **k):
+        return req(conn(port), "POST", f"/{KEY}/check?" + q(name, len(data), **k), samples(data))[1]["dup"]
+    assert dup("big.mov", big, dir="Trip") == "big.mov"
+    assert dup("small.py", small) == "small.py"
+    assert dup("small.py", small, dir="Trip") is None        # the folder should arrive complete
+    (dest / "Trip").mkdir()
+    (dest / "Trip" / "small.py").write_bytes(small)
+    assert dup("small.py", small, dir="Trip") == os.path.join("Trip", "small.py")
+
+
+def test_transfers_follow_an_upload(srv, server):
+    port, tr = srv[0], server.transfers
+    data = os.urandom(CH + 100)
+    files = [["Trip", "clip.mov", len(data)], ["Trip", "later.mov", 5], ["..", "bad", 1]]
+    assert req(conn(port), "POST", f"/{KEY}/announce?tab=t1", json.dumps(files).encode())[0] == 200
+    got = {c["name"]: c for c in tr.changes()}
+    assert set(got) == {"clip.mov", "later.mov"} and got["clip.mov"]["state"] == "waiting"
+    req(conn(port), "GET", f"/{KEY}/status?" + q("clip.mov", len(data), dir="Trip"))
+    req(conn(port), "PUT", f"/{KEY}/put?" + q("clip.mov", len(data), dir="Trip", index=0), data[:CH])
+    (c,) = tr.changes()
+    assert c["state"] == "receiving" and c["got"] == CH and c["dir"] == "Trip"
+    (c,) = tr.changes(time.time() + 100)
+    assert c["state"] == "paused"                            # nothing came for a while
+    req(conn(port), "PUT", f"/{KEY}/put?" + q("clip.mov", len(data), dir="Trip", index=1), data[CH:])
+    (c,) = tr.changes()
+    assert c["state"] == "done" and c["got"] == len(data)
+    assert req(conn(port), "POST", f"/{KEY}/bye?tab=t1", b"")[0] == 204
+    (c,) = tr.changes()
+    assert c["name"] == "later.mov" and c["state"] == "paused"
+    assert req(conn(port), "POST", f"/{KEY}/fail?" + q("later.mov", 5, dir="Trip"), b"no\nway")[0] == 200
+    (c,) = tr.changes()
+    assert c["state"] == "failed" and c["note"] == "no way"
+    assert req(conn(port), "POST", f"/{KEY}/announce", b"[1]")[0] == 400
+
+
+def test_server_stops_with_the_window(tmp_path):
+    """Closing the launcher's end of stdin (it quit or crashed) stops the server and prints progress until then."""
+    import subprocess
+    import sys
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    p = subprocess.Popen([sys.executable, "-u", S.__file__, "--bind", "127.0.0.1", "--port", str(port), "--allow",
+                          "127.0.0.1", "--dest", str(tmp_path / "in"), "--key", KEY, "--window"],
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    try:
+        assert p.stdout.readline().startswith("URL: ")
+        p.stdout.readline()
+        assert put(port, "a.bin", b"hello", 0)[1]["done"]
+        while not (line := p.stdout.readline()).startswith("@dropdock "):
+            assert line
+        (c,) = json.loads(line.split(" ", 1)[1])
+        assert c["name"] == "a.bin" and c["state"] == "done"
+        assert p.poll() is None
+        p.stdin.close()
+        assert p.wait(10) == 0
+    finally:
+        p.kill()

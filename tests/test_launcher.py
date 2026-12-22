@@ -45,7 +45,7 @@ def test_unknown_device_is_offered_and_let_in(root, tmp_path, monkeypatch):
     app = L.App(root, scan=False)
     port = free_port()
     app.dest.set(str(tmp_path / "in"))
-    app.lib.set("")
+    app.check.set("off")
     app.port.set(str(port))
     app.put_row("192.0.2.10", "someone else", "local network", True)   # 127.0.0.1 itself is not ticked
     log = []
@@ -91,21 +91,35 @@ def test_unknown_device_is_offered_and_let_in(root, tmp_path, monkeypatch):
     assert log[1] == ("after", 200)
     assert log[2][1] == ["http://127.0.0.1:%d/%s/" % (port, app.cfg["key"])]
     cfg = json.load(open(L.CFG, encoding="utf-8"))
-    assert set(cfg["allowed"]) == {"192.0.2.10", "127.0.0.1"} and cfg["library"] == ""
+    assert set(cfg["allowed"]) == {"192.0.2.10", "127.0.0.1"} and cfg["check"] == "off"
 
 
-def test_server_cmd_turns_off_duplicate_check_when_library_empty(root, tmp_path, monkeypatch):
+def test_server_cmd_turns_off_duplicate_check(root, tmp_path, monkeypatch):
     from dropdock import launcher as L
     monkeypatch.setattr(L, "CFG", str(tmp_path / "launcher.json"))
     monkeypatch.setattr(L, "local_addresses", lambda: [("192.168.1.20", "local network")])
     app = L.App(root, scan=False)
-    app.lib.set("")
+    app.check.set("off")
     app.whole.set(True)
     app.settings()
     cmd, allow = app.server_cmd()
     assert cmd[cmd.index("--library") + 1] == "none"
     assert allow == ["192.168.1.0/24"]
     assert cmd[cmd.index("--bind") + 1] == "192.168.1.20"
+
+
+def test_a_key_that_starts_with_a_dash_works(root, tmp_path, monkeypatch):
+    """One random key in 64 does; the server then refused to start every time."""
+    import subprocess
+    L, app = make_app(root, tmp_path, monkeypatch, {"key": "-abc123", "dest": str(tmp_path / "in")})
+    app.port.set(str(free_port()))
+    app.put_row("127.0.0.1", "me", "", True)
+    app.settings()
+    p = subprocess.Popen(app.server_cmd()[0], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    try:
+        assert p.stdout.readline().strip().endswith("/-abc123/")
+    finally:
+        p.kill()
 
 
 def test_arp_parsing(monkeypatch):
@@ -147,3 +161,71 @@ def test_status_colours_follow_mac_dark_mode(root, tmp_path, monkeypatch):
     app = L.App(root, scan=False)
     assert str(app.state.cget("foreground")) == L.DARK["stopped"]
     assert str(app.status.cget("foreground")) == L.DARK["hint"]
+
+
+def make_app(root, tmp_path, monkeypatch, saved=None):
+    from dropdock import launcher as L
+    monkeypatch.setattr(L, "CFG", str(tmp_path / "launcher.json"))
+    monkeypatch.setattr(L, "local_addresses", lambda: [("127.0.0.1", "test")])
+    if saved is not None:
+        (tmp_path / "launcher.json").write_text(json.dumps(saved), encoding="utf-8")
+    return L, L.App(root, scan=False)
+
+
+def test_one_folder_is_used_for_both_and_remembered(root, tmp_path, monkeypatch):
+    L, app = make_app(root, tmp_path, monkeypatch)
+    pick = str(tmp_path / "shows")
+    monkeypatch.setattr(L.filedialog, "askdirectory", lambda **k: pick)
+    app._browse(app.dest)                                   # one pick, nothing else pressed
+    cmd, _ = app.server_cmd()
+    assert cmd[cmd.index("--dest") + 1] == cmd[cmd.index("--library") + 1] == pick
+    again = L.load_cfg()                                    # what the next start sees
+    assert again["dest"] == pick and again["check"] == "same"
+
+
+@pytest.mark.parametrize("dest, lib, check", [
+    ("/a", "/a", "same"), ("/a", None, "same"), ("/a", "/b", "other"), ("/a", "", "off")])
+def test_settings_from_older_versions(tmp_path, monkeypatch, dest, lib, check):
+    from dropdock import launcher as L
+    monkeypatch.setattr(L, "CFG", str(tmp_path / "launcher.json"))
+    lib = L._DEST if lib is None else lib                   # None: left at the default
+    (tmp_path / "launcher.json").write_text(json.dumps({"dest": dest, "library": lib, "key": "abcd"}))
+    cfg = L.load_cfg()
+    assert cfg["check"] == check
+    assert L.library_of(cfg["check"], cfg["dest"], cfg["library"]) == {"same": dest, "other": lib, "off": ""}[check]
+
+
+def row(name, state, got=0, size=100, rate=0, note="", folder=""):
+    return {"from": "192.0.2.1", "dir": folder, "name": name, "size": size, "got": got, "state": state,
+            "note": note, "rate": rate}
+
+
+def test_incoming_files_are_listed_with_bars(root, tmp_path, monkeypatch):
+    L, app = make_app(root, tmp_path, monkeypatch)
+    app.put_row("192.0.2.1", "laptop", "Tailscale", True)
+    app.files.update_rows([row("n%d.jpg" % i, "waiting") for i in range(5000)])
+    app.files.update_rows([row("n3.jpg", "receiving", 50, rate=1e6), row("n4.jpg", "done", 100)])
+    app.show_totals()
+    root.update()
+    assert len(app.files.rows) == 5000 and app.files.order[0]["name"] == "n3.jpg"
+    assert app.files.order[-1]["name"] == "n4.jpg"
+    c = app.files.canvas
+    texts = [c.itemcget(i, "text") for i in c.find_all() if c.type(i) == "text"]
+    assert "n3.jpg" in texts and any("from laptop" in t for t in texts)
+    assert len(texts) < 200                                 # only what is in view is drawn
+    assert app.summary.cget("text").startswith("1 of 5000 files here")
+    app.files.interrupt("x")
+    assert {r["state"] for r in app.files.rows.values()} == {"paused", "done"}
+    app.files.resume("x")
+    assert app.files.totals()["over"] == 1 and app.files.rows[("192.0.2.1", "", "n3.jpg", 100)]["state"] == "waiting"
+
+
+def test_mac_quit_goes_through_the_window(root, tmp_path, monkeypatch):
+    """Cmd+Q calls ::tk::mac::Quit, whose default just exits and would leave the server running."""
+    from dropdock import launcher as L
+    monkeypatch.setattr(L, "MAC", True)
+    calls = []
+    monkeypatch.setattr(L.App, "quit", lambda self: calls.append(1))
+    make_app(root, tmp_path, monkeypatch)
+    root.tk.call("::tk::mac::Quit")
+    assert calls == [1]

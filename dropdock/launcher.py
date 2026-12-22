@@ -17,7 +17,7 @@ import sys
 import threading
 import time
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, font as tkfont, messagebox, ttk
 
 try:
     from dropdock import server as srv
@@ -30,13 +30,18 @@ SERVER = os.path.abspath(srv.__file__)
 WINDOWS = sys.platform == "win32"
 NOWIN = 0x08000000 if WINDOWS else 0  # CREATE_NO_WINDOW
 TAILNET = ipaddress.ip_network("100.64.0.0/10")
-CHECK = "\u2714"
+BOX, CHECK = "\u2610", "\u2611"
 MAC = sys.platform == "darwin"
+CHANGED = "Changed, restarting..."
+HALTED = "stopped here, continues when you start again"
 
-# Text colours. On a Mac in dark mode the light-theme greys and dark red/green are hard to read on the dark
-# window, so the window swaps to these lighter ones there (see App.__init__).
-LIGHT = {"hint": "#666", "stopped": "#a00", "running": "#080"}
-DARK = {"hint": "#a0a0a0", "stopped": "#ff6b6b", "running": "#4cd964"}
+# The window's colours, for light and dark systems.
+LIGHT = {"bg": "#eef2ef", "card": "#ffffff", "field": "#ffffff", "button": "#f0f4f1", "line": "#cfd8d1",
+         "bar": "#e1e8e3", "text": "#17201a", "hint": "#5d6a61", "accent": "#1f8543", "on": "#ffffff",
+         "running": "#1a7339", "stopped": "#b3261e", "warn": "#96610a"}
+DARK = {"bg": "#101412", "card": "#181e1b", "field": "#101412", "button": "#26302a", "line": "#38443d",
+        "bar": "#2a332e", "text": "#edf2ee", "hint": "#98a49c", "accent": "#56c271", "on": "#07210f",
+        "running": "#6fd488", "stopped": "#ff8078", "warn": "#e8b04f"}
 
 
 def mac_dark(root):
@@ -46,6 +51,19 @@ def mac_dark(root):
     try:
         return bool(int(root.tk.call("::tk::unsupported::MacWindowStyle", "isdark", root)))
     except (tk.TclError, ValueError):
+        return False
+
+
+def windows_dark():
+    """True if Windows is set to dark mode for apps."""
+    if not WINDOWS:
+        return False
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                            r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize") as k:
+            return winreg.QueryValueEx(k, "AppsUseLightTheme")[0] == 0
+    except OSError:
         return False
 
 
@@ -78,19 +96,31 @@ def config_path():
 
 CFG = config_path()
 _DEST = os.path.join(os.path.expanduser("~"), "Downloads", APP)
-DEFAULTS = {"dest": _DEST, "library": _DEST, "port": 8765, "key": None, "allowed": {}, "whole_lan": False}
+# "check" says where to look for files this computer already has: in the "same" folder the files go to, in an
+# "other" folder ("library"), or "off".
+DEFAULTS = {"dest": _DEST, "library": "", "check": "same", "port": 8765, "key": None, "allowed": {}, "whole_lan": False}
 
 
 def load_cfg():
     cfg = dict(DEFAULTS)
     try:
         with open(CFG, encoding="utf-8") as fh:
-            cfg.update(json.load(fh))
+            saved = json.load(fh)
+        if "check" not in saved and "library" in saved:  # up to 0.2.0 this was a second folder to pick
+            lib = saved["library"]
+            # still the default although the other folder was changed: it was never picked on purpose
+            saved["check"] = "off" if not lib else "same" if lib in (saved.get("dest"), _DEST) else "other"
+        cfg.update(saved)
     except (OSError, ValueError):
         pass
     if not cfg.get("key"):
         cfg["key"] = secrets.token_urlsafe(9)
     return cfg
+
+
+def library_of(check, dest, other):
+    """The folder searched for files this computer already has; "" for none."""
+    return {"same": dest, "other": other}.get(check, "")
 
 
 def save_cfg(cfg):
@@ -243,108 +273,492 @@ def discover(own):
 
 
 # ---- window ----------------------------------------------------------------------------------------------
+def size_text(n):
+    return "%.2f GB" % (n / 1e9) if n >= 1e9 else "%.0f MB" % (n / 1e6) if n >= 1e6 else "%d KB" % -(-n // 1000)
+
+
+def time_left(seconds):
+    if seconds < 60:
+        return "under a minute left"
+    return "%d min left" % -(-seconds // 60) if seconds < 5400 else "%.1f h left" % (seconds / 3600)
+
+
+def count(n, word="file"):
+    return "%d %s%s" % (n, word, "" if n == 1 else "s")
+
+
+def open_folder(path):
+    try:
+        os.makedirs(path, exist_ok=True)
+        if WINDOWS:
+            os.startfile(path)
+        else:
+            subprocess.Popen(["open" if MAC else "xdg-open", path], stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL)
+    except OSError as e:
+        messagebox.showerror(APP, "Could not open the folder:\n%s" % e)
+
+
+class Bar(tk.Canvas):
+    """A plain progress bar."""
+
+    def __init__(self, parent, fg, height):
+        super().__init__(parent, height=height, width=50, background=fg["bar"], highlightthickness=0, borderwidth=0)
+        self.part, self.bar = 0.0, self.create_rectangle(0, 0, 0, 0, fill=fg["accent"], width=0)
+        self.bind("<Configure>", lambda _: self.show(self.part))
+
+    def show(self, part):
+        self.part = part
+        self.coords(self.bar, 0, 0, self.winfo_width() * part, self.winfo_height())
+
+
+class TransferList(ttk.Frame):
+    """The incoming files, each with its own progress bar. Only the rows in view are drawn, so a folder with
+    thousands of files stays quick."""
+    RANK = {"receiving": 0, "paused": 1, "failed": 2, "waiting": 3}
+
+    def __init__(self, parent, fg, px, fonts, device_name):
+        super().__init__(parent, style="Card.TFrame")
+        self.fg, self.px, self.fonts, self.device_name = fg, px, fonts, device_name
+        self.rows, self.order, self.seq, self.pending = {}, [], 0, False
+        self.canvas = tk.Canvas(self, background=fg["card"], highlightthickness=0, borderwidth=0,
+                                height=px(160), yscrollincrement=px(18))
+        self.sb = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
+        self.canvas.configure(yscrollcommand=self._scrolled)
+        self.canvas.pack(side="left", fill="both", expand=True)
+        self.sb.pack(side="right", fill="y")
+        self.row_h = fonts["bold"].metrics("linespace") + fonts["small"].metrics("linespace") + px(27)
+        self.canvas.bind("<Configure>", lambda _: self.redraw())
+        self.canvas.bind("<MouseWheel>", self._wheel)
+        self.canvas.bind("<Button-4>", lambda _: self.canvas.yview_scroll(-2, "units"))
+        self.canvas.bind("<Button-5>", lambda _: self.canvas.yview_scroll(2, "units"))
+
+    def _wheel(self, ev):
+        step = ev.delta / 40 if abs(ev.delta) >= 40 else ev.delta  # Windows sends 120s, a Mac small numbers
+        self.canvas.yview_scroll(int(-step) or (-1 if ev.delta > 0 else 1), "units")
+
+    def _scrolled(self, a, b):
+        self.sb.set(a, b)
+        self.redraw(sort=False)
+
+    # -- data
+    def update_rows(self, changes):
+        for c in changes:
+            key = (c["from"], c["dir"], c["name"], c["size"])
+            old = self.rows.get(key)
+            if not old or old["state"] != c["state"]:
+                self.seq += 1
+                c["seq"] = self.seq
+            else:
+                c["seq"] = old["seq"]
+            self.rows[key] = c
+        self.redraw()
+
+    def interrupt(self, note):
+        """The server stopped: nothing is moving any more."""
+        for r in self.rows.values():
+            if r["state"] in ("receiving", "waiting"):
+                r.update(state="paused", note=note, rate=0)
+        self.redraw()
+
+    def resume(self, note):
+        """The server is back: what `interrupt` stopped is expected again."""
+        for r in self.rows.values():
+            if r["state"] == "paused" and r["note"] == note:
+                r.update(state="waiting", note="")
+        self.redraw()
+
+    def clear_finished(self):
+        self.rows = {k: r for k, r in self.rows.items() if r["state"] not in ("done", "skipped", "failed")}
+        self.redraw()
+
+    def totals(self):
+        t = {"n": len(self.rows), "size": 0, "got": 0, "rate": 0, "over": 0, "failed": 0, "receiving": 0}
+        for r in self.rows.values():
+            if r["state"] == "failed":
+                t["failed"] += 1
+                continue
+            t["size"] += r["size"]
+            t["got"] += r["got"]
+            t["rate"] += r["rate"]
+            t["over"] += r["state"] in ("done", "skipped")
+            t["receiving"] += r["state"] == "receiving"
+        return t
+
+    # -- drawing
+    def redraw(self, sort=True):
+        self.resort = getattr(self, "resort", False) or sort
+        if not self.pending:
+            self.pending = True
+            self.after_idle(self._draw)
+
+    def _fit(self, text, font, width, tail=False):
+        """`text` cut to `width` pixels; `tail` keeps the end (a file's extension) as well."""
+        if font.measure(text) <= width:
+            return text
+        lo, hi = 0, len(text)
+        cut = (lambda n: text[:n - n // 3] + "\u2026" + text[len(text) - n // 3:]) if tail else \
+            (lambda n: text[:n] + "\u2026")
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            lo, hi = (mid, hi) if font.measure(cut(mid)) <= width else (lo, mid - 1)
+        return cut(lo)
+
+    def _describe(self, r):
+        """(right-hand text, its colour, second line)"""
+        where = [r["dir"]] if r["dir"] else []
+        size, st, fg = size_text(r["size"]), r["state"], self.fg
+        pct = "%d%%" % (100 * r["got"] // r["size"]) if r["size"] else ""
+        if st == "receiving":
+            where.append("%s of %s" % (size_text(r["got"]), size))
+            right, colour = "%s   %.1f MB/s" % (pct, r["rate"] / 1e6), fg["text"]
+        elif st == "done":
+            right, colour = "Received", fg["running"]
+            where += [size] + ([r["note"]] if r["note"] else [])
+        elif st == "skipped":
+            right, colour = "Already here", fg["running"]
+            where += [size, "same as " + r["note"]]
+        elif st == "failed":
+            right, colour = "Failed", fg["stopped"]
+            where = [r["note"]] + where
+        elif st == "paused":
+            right, colour = ("Interrupted %s" % pct if r["got"] else "Interrupted"), fg["warn"]
+            where = [r["note"], size] + where
+        else:
+            right, colour = "Waiting", fg["hint"]
+            where.append(size)
+        where.append("from " + self.device_name(r["from"]))
+        return right, colour, "  \u00b7  ".join(where)
+
+    def _draw(self):
+        self.pending = False
+        c, px, fg = self.canvas, self.px, self.fg
+        if self.resort:
+            self.resort = False
+            self.order = sorted(self.rows.values(), key=lambda r: (self.RANK.get(r["state"], 4),
+                                                                   r["seq"] if r["state"] in self.RANK else -r["seq"]))
+            region = (0, 0, 1, max(len(self.order) * self.row_h, c.winfo_height()))
+            if region != getattr(self, "region", None):
+                self.region = region
+                c.configure(scrollregion=region)
+        c.delete("all")
+        w, h = c.winfo_width(), c.winfo_height()
+        if not self.order:
+            c.create_text(w // 2, h // 2, text="Files show up here as soon as someone picks them.",
+                          fill=fg["hint"], font=self.fonts["normal"], width=max(w - px(40), 50), justify="center")
+            return
+        top = int(c.canvasy(0))
+        x0, x1 = px(4), w - px(12)
+        for i in range(max(0, top // self.row_h), min(len(self.order), (top + h) // self.row_h + 1)):
+            r, y = self.order[i], i * self.row_h
+            right, colour, second = self._describe(r)
+            rw = self.fonts["small"].measure(right)
+            c.create_text(x0, y + px(7), anchor="nw", fill=fg["text"], font=self.fonts["bold"],
+                          text=self._fit(r["name"], self.fonts["bold"], x1 - x0 - rw - px(16), tail=True))
+            c.create_text(x1, y + px(8), anchor="ne", text=right, fill=colour, font=self.fonts["small"])
+            y2 = y + px(8) + self.fonts["bold"].metrics("linespace")
+            c.create_text(x0, y2, anchor="nw", fill=fg["hint"], font=self.fonts["small"],
+                          text=self._fit(second, self.fonts["small"], x1 - x0))
+            yb = y2 + self.fonts["small"].metrics("linespace") + px(5)
+            over = r["state"] in ("done", "skipped")
+            part = 1.0 if over else r["got"] / r["size"] if r["size"] else 0.0
+            c.create_rectangle(x0, yb, x1, yb + px(4), fill=fg["bar"], width=0)
+            if part:
+                fill = fg["stopped"] if r["state"] == "failed" else fg["warn"] if r["state"] == "paused" else fg["accent"]
+                c.create_rectangle(x0, yb, x0 + (x1 - x0) * part, yb + px(4), fill=fill, width=0)
+
+
 class App:
     def __init__(self, root, scan=True):
         self.root, self.cfg = root, load_cfg()
-        self.proc, self.q, self.asked = None, queue.Queue(), set()
+        self.proc, self.q, self.asked, self.closing = None, queue.Queue(), set(), False
         self.own = local_addresses()
-        self.fg = DARK if mac_dark(root) else LIGHT
+        self.fg = DARK if mac_dark(root) or windows_dark() else LIGHT
+        self.scale = max(1.0, root.winfo_fpixels("1i") / 96)
+        px = self.px
+        self.look()
         root.title("dropdock")
-        root.geometry("760x640")
-        root.minsize(640, 520)
+        w, h = min(px(1000), root.winfo_screenwidth() - 40), min(px(700), root.winfo_screenheight() - 90)
+        root.geometry("%dx%d" % (w, h))
+        root.minsize(min(w, px(860)), min(h, px(620)))
         root.protocol("WM_DELETE_WINDOW", self.quit)
-        pad = dict(padx=8, pady=4)
+        if MAC:  # Cmd+Q, the app menu and the Dock: Tk's own handler exits at once and leaves the server running
+            root.createcommand("::tk::mac::Quit", self.quit)
 
-        f = ttk.LabelFrame(root, text="1. Where should the files go?")
-        f.pack(fill="x", **pad)
+        page = ttk.Frame(root, padding=px(16))
+        page.pack(fill="both", expand=True)
+        page.columnconfigure(0, weight=2, uniform="c")
+        page.columnconfigure(1, weight=3, uniform="c")
+        page.rowconfigure(1, weight=1)
+
+        f = ttk.Frame(page)
+        f.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, px(12)))
+        ttk.Label(f, text="dropdock", font=self.fonts["title"]).pack(side="left")
+        self.state = ttk.Label(f, text="Stopped", foreground=self.fg["stopped"], font=self.fonts["bold"])
+        self.state.pack(side="left", padx=px(14), pady=(px(5), 0))
+        self.go = ttk.Button(f, text="Start", command=self.start_stop, style="Go.TButton", width=10)
+        self.go.pack(side="right")
+
+        left, right = ttk.Frame(page), ttk.Frame(page)
+        left.grid(row=1, column=0, sticky="nsew", padx=(0, px(12)))
+        right.grid(row=1, column=1, sticky="nsew")
+
+        # -- folder
+        f = self.card(left, "Where should the files go?")
+        f.columnconfigure(0, weight=1)
         self.dest = tk.StringVar(value=self.cfg["dest"])
         self.lib = tk.StringVar(value=self.cfg["library"])
-        self._folder_row(f, "Save into:", self.dest, 0)
-        self._folder_row(f, "Skip files already in:", self.lib, 1)
-        ttk.Label(f, text="Files this computer already has anywhere in that folder are marked \"already there\" "
-                          "instead of being sent again. Leave empty to turn this off.",
-                  foreground=self.fg["hint"], wraplength=560).grid(row=2, column=1, columnspan=2, sticky="w")
-        f.columnconfigure(1, weight=1)
+        self.check = tk.StringVar(value=self.cfg["check"])
+        self._folder_row(f, self.dest, 1)
+        ttk.Label(f, text="Skip files I already have", style="Card.TLabel").grid(row=2, column=0, columnspan=2,
+                                                                                sticky="w", pady=(px(10), 0))
+        for i, (value, text) in enumerate((("same", "Look in this same folder"),
+                                           ("other", "Look in another folder"),
+                                           ("off", "Don't check, always receive"))):
+            ttk.Radiobutton(f, text=text, value=value, variable=self.check, command=self.check_changed,
+                            style="Card.TRadiobutton").grid(row=3 + i if i < 2 else 6, column=0, columnspan=2,
+                                                            sticky="w")
+        self.lib_row = self._folder_row(f, self.lib, 5)
+        self.show_lib_row()
 
-        f = ttk.LabelFrame(root, text="2. Which devices may send files?")
-        f.pack(fill="both", expand=True, **pad)
+        # -- devices
+        f = self.card(left, "Who may send?", expand=True)
         cols = ("allow", "name", "ip", "where")
-        self.tree = ttk.Treeview(f, columns=cols, show="headings", height=8, selectmode="none")
-        for c, t, w in zip(cols, ("Allow", "Name", "Address", "Network"), (50, 220, 130, 200)):
-            self.tree.heading(c, text=t)
-            self.tree.column(c, width=w, anchor="center" if c == "allow" else "w", stretch=c != "allow")
-        self.tree.grid(row=0, column=0, columnspan=4, sticky="nsew", padx=4, pady=4)
+        box = ttk.Frame(f, style="Card.TFrame")
+        box.grid(row=1, column=0, columnspan=3, sticky="nsew")
+        self.tree = ttk.Treeview(box, columns=cols, show="headings", height=4, selectmode="none")
+        for c, t, wd in zip(cols, ("", "Name", "Address", "Network"), (34, 100, 112, 50)):
+            self.tree.heading(c, text=t, anchor="w")
+            self.tree.column(c, width=px(wd), minwidth=px(34), anchor="center" if c == "allow" else "w",
+                             stretch=c in ("name", "where"))
         self.tree.bind("<Button-1>", self.toggle)
-        sb = ttk.Scrollbar(f, orient="vertical", command=self.tree.yview)
-        sb.grid(row=0, column=4, sticky="ns")
+        sb = ttk.Scrollbar(box, orient="vertical", command=self.tree.yview)
+        sb.pack(side="right", fill="y")
+        self.tree.pack(side="left", fill="both", expand=True)
         self.tree.configure(yscrollcommand=sb.set)
-        self.scan_btn = ttk.Button(f, text="Scan network", command=self.scan)
-        self.scan_btn.grid(row=1, column=0, sticky="w", padx=4)
-        ttk.Label(f, text="Add address:").grid(row=1, column=1, sticky="e")
+        self.status = ttk.Label(f, text="Click a row to tick or untick it.", style="Hint.TLabel",
+                                foreground=self.fg["hint"])
+        self.status.grid(row=2, column=0, columnspan=4, sticky="ew", pady=(px(6), px(6)))
+        self.wrap(self.status)
         self.manual = tk.StringVar()
-        e = ttk.Entry(f, textvariable=self.manual, width=18)
-        e.grid(row=1, column=2, sticky="w")
+        e = ttk.Entry(f, textvariable=self.manual, width=16)
+        e.grid(row=3, column=0, sticky="ew")
         e.bind("<Return>", lambda _: self.add_manual())
-        ttk.Button(f, text="Add", command=self.add_manual).grid(row=1, column=3, sticky="w", padx=4)
+        ttk.Button(f, text="Add address", command=self.add_manual).grid(row=3, column=1, padx=px(6))
+        self.scan_btn = ttk.Button(f, text="Scan again", command=self.scan)
+        self.scan_btn.grid(row=3, column=2, sticky="e")
         self.lans = sorted({str(lan_of(ip)) for ip, lab in self.own if lab == "local network"})
         self.whole = tk.BooleanVar(value=self.cfg.get("whole_lan", False))
-        ttk.Checkbutton(f, variable=self.whole, command=self.changed,
-                        text="Allow any device on my local network (%s) - it still needs the link"
-                        % ", ".join(self.lans or ["none found"])).grid(row=2, column=0, columnspan=4,
-                                                                      sticky="w", padx=4)
-        self.status = ttk.Label(f, text="Click a row to tick or untick it.", foreground=self.fg["hint"])
-        self.status.grid(row=3, column=0, columnspan=4, sticky="w", padx=4)
+        ttk.Checkbutton(f, variable=self.whole, command=self.changed, style="Card.TCheckbutton",
+                        text="Any device on my local network").grid(row=4, column=0, columnspan=4, sticky="w",
+                                                                    pady=(px(8), 0))
+        ttk.Label(f, text="%s. They still need the link." % ", ".join(self.lans or ["None found"]),
+                  style="Hint.TLabel").grid(row=5, column=0, columnspan=4, sticky="w", padx=(px(22), 0))
         f.columnconfigure(0, weight=1)
-        f.rowconfigure(0, weight=1)
+        f.rowconfigure(1, weight=1)
         self.rows = {}
         for ip, (name, where) in self.cfg["allowed"].items():
             self.put_row(ip, name, where, True)
 
-        f = ttk.Frame(root)
-        f.pack(fill="x", **pad)
-        self.go = ttk.Button(f, text="Start", command=self.start_stop)
-        self.go.pack(side="left")
-        ttk.Label(f, text="  Port:").pack(side="left")
+        # -- link
+        f = self.card(right, "Open this link on the other device")
+        f.columnconfigure(0, weight=1)
+        self.links = ttk.Frame(f, style="Card.TFrame")
+        self.links.grid(row=1, column=0, sticky="ew")
+        self.no_link()
+        row = ttk.Frame(f, style="Card.TFrame")
+        row.grid(row=2, column=0, sticky="ew", pady=(px(8), 0))
+        ttk.Button(row, text="New link", command=self.new_key).pack(side="left")
         self.port = tk.StringVar(value=str(self.cfg["port"]))
-        ttk.Entry(f, textvariable=self.port, width=6).pack(side="left")
-        ttk.Button(f, text="New link", command=self.new_key).pack(side="left", padx=8)
-        self.state = ttk.Label(f, text="Stopped", foreground=self.fg["stopped"])
-        self.state.pack(side="left", padx=8)
+        ttk.Entry(row, textvariable=self.port, width=6).pack(side="right")
+        ttk.Label(row, text="Port", style="Hint.TLabel").pack(side="right", padx=px(6))
 
-        f = ttk.LabelFrame(root, text="3. Open this link on the other device")
-        f.pack(fill="x", **pad)
-        self.links = ttk.Frame(f)
-        self.links.pack(fill="x")
-        ttk.Label(self.links, text="(press Start)", foreground=self.fg["hint"]).pack(anchor="w", padx=4)
+        # -- incoming files
+        f = self.card(right, "Incoming files", expand=True)
+        f.columnconfigure(0, weight=1)
+        f.rowconfigure(3, weight=1)
+        self.summary = ttk.Label(f, text="", style="Hint.TLabel")
+        self.summary.grid(row=1, column=0, sticky="ew")
+        self.total = Bar(f, self.fg, px(8))
+        self.total.grid(row=2, column=0, sticky="ew", pady=(px(6), px(6)))
+        self.files = TransferList(f, self.fg, px, self.fonts, self.device_name)
+        self.files.grid(row=3, column=0, sticky="nsew")
+        row = ttk.Frame(f, style="Card.TFrame")
+        row.grid(row=4, column=0, sticky="ew", pady=(px(8), 0))
+        ttk.Button(row, text="Open folder", command=lambda: open_folder(self.dest.get().strip())).pack(side="left")
+        ttk.Button(row, text="Clear finished", command=self.clear_finished).pack(side="left", padx=px(6))
+        self.log_btn = ttk.Button(row, text="Show log", command=self.toggle_log)
+        self.log_btn.pack(side="right")
 
-        f = ttk.LabelFrame(root, text="Log")
-        f.pack(fill="both", expand=True, **pad)
-        self.log = tk.Text(f, height=8, wrap="word", state="disabled", font=("TkFixedFont", 9))
+        # -- log, in place of the list when asked for
+        self.log_box = ttk.Frame(f, style="Card.TFrame")
+        self.log = tk.Text(self.log_box, height=8, wrap="word", state="disabled", font="TkFixedFont", relief="flat",
+                           borderwidth=0, highlightthickness=0, background=self.fg["card"],
+                           foreground=self.fg["text"])
         self.log.pack(fill="both", expand=True, side="left")
-        sb = ttk.Scrollbar(f, command=self.log.yview)
+        sb = ttk.Scrollbar(self.log_box, command=self.log.yview)
         sb.pack(side="right", fill="y")
         self.log.configure(yscrollcommand=sb.set)
 
+        self.show_totals()
         root.after(200, self.pump)
         if scan:
             self.scan()
 
+    # -- look
+    def px(self, n):
+        return round(n * self.scale)
+
+    def look(self):
+        fg, px = self.fg, self.px
+        base = tkfont.nametofont("TkDefaultFont")
+        n = abs(base.cget("size")) or 10
+        sign = -1 if base.cget("size") < 0 else 1  # negative sizes are pixels
+
+        def font(size, weight="normal"):
+            f = base.copy()
+            f.configure(size=sign * size, weight=weight)
+            return f
+        self.fonts = {"normal": base, "small": font(n), "bold": font(n, "bold"), "head": font(n + 1, "bold"),
+                      "title": font(n + 9, "bold")}
+        self.root.configure(background=fg["bg"])
+        st = ttk.Style(self.root)
+        st.theme_use("clam")  # the one theme whose colours can be set on every system
+        st.configure(".", background=fg["bg"], foreground=fg["text"], fieldbackground=fg["field"],
+                     bordercolor=fg["line"], lightcolor=fg["field"], darkcolor=fg["field"], troughcolor=fg["bar"],
+                     insertcolor=fg["text"], selectbackground=fg["accent"], selectforeground=fg["on"],
+                     focuscolor=fg["accent"], font=base)
+        st.configure("Card.TFrame", background=fg["card"])
+        st.configure("Card.TLabel", background=fg["card"])
+        st.configure("Head.TLabel", background=fg["card"], font=self.fonts["head"])
+        st.configure("Hint.TLabel", background=fg["card"], foreground=fg["hint"], font=self.fonts["small"])
+        st.configure("TEntry", padding=px(5))
+        st.map("TEntry", bordercolor=[("focus", fg["accent"])], lightcolor=[("focus", fg["accent"])],
+               fieldbackground=[("readonly", fg["field"])], foreground=[("readonly", fg["text"])])
+        st.configure("TButton", background=fg["button"], bordercolor=fg["line"], lightcolor=fg["button"],
+                     darkcolor=fg["button"], padding=(px(10), px(4)), width=0, anchor="center")
+        st.map("TButton", background=[("active", fg["line"])], foreground=[("disabled", fg["hint"])])
+        st.configure("Go.TButton", background=fg["accent"], foreground=fg["on"], bordercolor=fg["accent"],
+                     lightcolor=fg["accent"], darkcolor=fg["accent"], font=self.fonts["bold"],
+                     padding=(px(16), px(7)))
+        st.map("Go.TButton", background=[("active", fg["running"])])
+        for s in ("TCheckbutton", "TRadiobutton"):
+            st.configure("Card." + s, background=fg["card"], indicatorbackground=fg["field"],
+                         indicatorforeground=fg["on"], upperbordercolor=fg["hint"], lowerbordercolor=fg["hint"],
+                         indicatorsize=px(12), padding=px(2))
+            st.map("Card." + s, background=[("active", fg["card"])],
+                   indicatorbackground=[("selected", fg["accent"])])
+        st.configure("Treeview", background=fg["card"], fieldbackground=fg["card"], foreground=fg["text"],
+                     bordercolor=fg["card"], lightcolor=fg["card"], borderwidth=0,
+                     rowheight=base.metrics("linespace") + px(9))
+        st.configure("Treeview.Heading", background=fg["card"], foreground=fg["hint"], relief="flat",
+                     bordercolor=fg["card"], lightcolor=fg["card"], darkcolor=fg["card"], font=self.fonts["small"])
+        st.map("Treeview.Heading", background=[("active", fg["card"])])
+        st.configure("Vertical.TScrollbar", background=fg["line"], troughcolor=fg["card"], bordercolor=fg["card"],
+                     lightcolor=fg["line"], darkcolor=fg["line"], arrowcolor=fg["hint"], gripcount=0)
+        st.map("Vertical.TScrollbar", background=[("disabled", fg["card"])], arrowcolor=[("disabled", fg["card"])],
+               lightcolor=[("disabled", fg["card"])], darkcolor=[("disabled", fg["card"])])
+        st.layout("Vertical.TScrollbar", [("Vertical.Scrollbar.trough", {"sticky": "ns", "children": [
+            ("Vertical.Scrollbar.thumb", {"expand": "1", "sticky": "nswe"})]})])  # no arrow buttons
+        if WINDOWS and fg is DARK:  # a dark title bar to match
+            try:
+                from ctypes import byref, c_int, windll
+                self.root.update_idletasks()
+                windll.dwmapi.DwmSetWindowAttribute(windll.user32.GetParent(self.root.winfo_id()), 20,
+                                                    byref(c_int(1)), 4)
+            except Exception:
+                pass
+
+    def card(self, parent, title, expand=False):
+        f = ttk.Frame(parent, style="Card.TFrame", padding=self.px(14))
+        f.pack(fill="both" if expand else "x", expand=expand, pady=(0 if not parent.winfo_children()[:-1]
+                                                                    else self.px(12), 0))
+        ttk.Label(f, text=title, style="Head.TLabel").grid(row=0, column=0, columnspan=4, sticky="w",
+                                                           pady=(0, self.px(8)))
+        return f
+
+    def wrap(self, label):
+        label.bind("<Configure>", lambda ev: label.configure(wraplength=max(ev.width - 4, 80)))
+
     # -- helpers
-    def _folder_row(self, f, label, var, r):
-        ttk.Label(f, text=label).grid(row=r, column=0, sticky="w", padx=4, pady=2)
-        ttk.Entry(f, textvariable=var).grid(row=r, column=1, sticky="ew", pady=2)
-        ttk.Button(f, text="Browse...", command=lambda: self._browse(var)).grid(row=r, column=2, padx=4)
+    def _folder_row(self, f, var, r):
+        row = ttk.Frame(f, style="Card.TFrame")
+        row.grid(row=r, column=0, columnspan=2, sticky="ew", pady=self.px(2))
+        row.columnconfigure(0, weight=1)
+        e = ttk.Entry(row, textvariable=var, width=10)
+        e.grid(row=0, column=0, sticky="ew")
+        for ev in ("<Return>", "<FocusOut>"):
+            e.bind(ev, lambda _: self.folders_changed())
+        ttk.Button(row, text="Browse...", command=lambda: self._browse(var)).grid(row=0, column=1,
+                                                                                 padx=(self.px(6), 0))
+        return row
 
     def _browse(self, var):
         d = filedialog.askdirectory(initialdir=var.get() if os.path.isdir(var.get()) else None)
         if d:
             var.set(os.path.normpath(d))
+            self.folders_changed()
+
+    def show_lib_row(self):
+        if self.check.get() == "other":
+            self.lib_row.grid()
+        else:
+            self.lib_row.grid_remove()
+
+    def check_changed(self):
+        self.show_lib_row()
+        self.folders_changed()
+
+    def folders(self):
+        return self.dest.get().strip(), library_of(self.check.get(), self.dest.get().strip(), self.lib.get().strip())
+
+    def folders_changed(self):
+        """Remember the folders at once, and let a running server use them."""
+        if not self.dest.get().strip():
+            return  # half-typed; Start asks for it
+        self.settings()
+        if self.proc and self.folders() != self.running_folders:
+            self.changed()
 
     def write(self, text):
         self.log.configure(state="normal")
         self.log.insert("end", text.rstrip("\n") + "\n")
         self.log.see("end")
         self.log.configure(state="disabled")
+
+    def toggle_log(self):
+        if self.log_box.winfo_manager():
+            self.log_box.grid_remove()
+            self.files.grid()
+            self.log_btn.configure(text="Show log")
+        else:
+            self.files.grid_remove()
+            self.log_box.grid(row=3, column=0, sticky="nsew")
+            self.log_btn.configure(text="Show files")
+
+    def device_name(self, ip):
+        iid = self.rows.get(ip)
+        name = self.tree.set(iid, "name") if iid else ""
+        return ip if not name or name.startswith("(") else name
+
+    def clear_finished(self):
+        self.files.clear_finished()
+        self.show_totals()
+
+    def show_totals(self):
+        t = self.files.totals()
+        if not t["n"]:
+            self.summary.configure(text="Nothing yet")
+        else:
+            bits = ["%d of %s here" % (t["over"], count(t["n"])),
+                    "%s of %s" % (size_text(t["got"]), size_text(t["size"]))]
+            if t["failed"]:
+                bits.append("%d failed" % t["failed"])
+            if t["rate"] > 1000:
+                bits += ["%.1f MB/s" % (t["rate"] / 1e6), time_left((t["size"] - t["got"]) / t["rate"])]
+            self.summary.configure(text="  \u00b7  ".join(bits))
+        done = t["n"] and t["over"] + t["failed"] == t["n"]
+        self.total.show(t["got"] / t["size"] if t["size"] else 1.0 if done else 0.0)
 
     def put_row(self, ip, name, where, allowed=None):
         if ip in self.rows:
@@ -354,23 +768,23 @@ class App:
             if where:
                 self.tree.set(iid, "where", where)
             if allowed is not None:
-                self.tree.set(iid, "allow", CHECK if allowed else "")
+                self.tree.set(iid, "allow", CHECK if allowed else BOX)
             return
-        self.rows[ip] = self.tree.insert("", "end", values=(CHECK if allowed else "", name, ip, where))
+        self.rows[ip] = self.tree.insert("", "end", values=(CHECK if allowed else BOX, name, ip, where))
 
     def allowed(self):
         return {self.tree.set(i, "ip"): (self.tree.set(i, "name"), self.tree.set(i, "where"))
-                for i in self.tree.get_children() if self.tree.set(i, "allow")}
+                for i in self.tree.get_children() if self.tree.set(i, "allow") == CHECK}
 
     def toggle(self, ev):
         iid = self.tree.identify_row(ev.y)
         if iid:
-            self.tree.set(iid, "allow", "" if self.tree.set(iid, "allow") else CHECK)
+            self.tree.set(iid, "allow", BOX if self.tree.set(iid, "allow") == CHECK else CHECK)
             self.changed()
 
     def changed(self):
         if self.proc:
-            self.status.configure(text="Changed - restarting (uploads in progress continue by themselves).")
+            self.status.configure(text=CHANGED)
             self.restart()
 
     def add_manual(self):
@@ -407,7 +821,7 @@ class App:
 
     # -- server
     def settings(self):
-        self.cfg.update(dest=self.dest.get().strip(), library=self.lib.get().strip(),
+        self.cfg.update(dest=self.dest.get().strip(), library=self.lib.get().strip(), check=self.check.get(),
                         allowed={ip: list(v) for ip, v in self.allowed().items()}, whole_lan=self.whole.get())
         try:
             self.cfg["port"] = int(self.port.get())
@@ -433,7 +847,8 @@ class App:
                 py = py[:-len("pythonw.exe")] + "python.exe"
             start = [py, "-u", SERVER]
         cmd = start + ["--port", str(self.cfg["port"]), "--dest", self.cfg["dest"],
-               "--key", self.cfg["key"], "--library", self.cfg["library"] or "none"]
+               "--key=" + self.cfg["key"],  # one word: a random key may start with "-"
+               "--library", self.folders()[1] or "none", "--window"]
         for b in [ip for ip, _ in self.own] or ["0.0.0.0"]:
             cmd += ["--bind", b]
         for a in allow:
@@ -453,17 +868,33 @@ class App:
             return
         try:
             env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
-            self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env,
+            # the server stops when its stdin closes, so it never outlives this window, even if that crashes
+            self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env,
                                          creationflags=NOWIN, bufsize=1, encoding="utf-8", errors="replace")
         except OSError as e:
             messagebox.showerror(APP, "Could not start the server:\n%s" % e)
             return
+        self.running_folders = self.folders()
         self.write("--- started %s" % time.strftime("%H:%M:%S"))
         threading.Thread(target=self.reader, args=(self.proc,), daemon=True).start()
         self.go.configure(text="Stop")
         self.state.configure(text="Running", foreground=self.fg["running"])
+        self.files.resume(HALTED)
         for w in self.links.winfo_children():
             w.destroy()
+
+    def no_link(self):
+        for w in self.links.winfo_children():
+            w.destroy()
+        ttk.Label(self.links, text="Press Start to get the link.", style="Hint.TLabel").pack(anchor="w")
+
+    def stopped(self):
+        """What the window shows once the server is gone."""
+        self.go.configure(text="Start")
+        self.state.configure(text="Stopped", foreground=self.fg["stopped"])
+        self.no_link()
+        self.files.interrupt(HALTED)
+        self.show_totals()
 
     def reader(self, proc):
         for line in proc.stdout:
@@ -478,21 +909,20 @@ class App:
                 p.wait(5)
             except subprocess.TimeoutExpired:
                 p.kill()
-        self.go.configure(text="Start")
-        self.state.configure(text="Stopped", foreground=self.fg["stopped"])
+        self.stopped()
 
     def restart(self):
         self.stop()
         self.start()
 
     def link_row(self, url, where):
-        row = ttk.Frame(self.links)
-        row.pack(fill="x", padx=4, pady=1)
-        e = ttk.Entry(row, font=("TkFixedFont", 10))
+        row = ttk.Frame(self.links, style="Card.TFrame")
+        row.pack(fill="x", pady=self.px(2))
+        e = ttk.Entry(row, font="TkFixedFont")
         e.insert(0, url)
         e.configure(state="readonly")
         e.pack(side="left", fill="x", expand=True)
-        ttk.Label(row, text=" " + where, width=18).pack(side="left")
+        ttk.Label(row, text=where, style="Hint.TLabel").pack(side="left", padx=self.px(8))
 
         def copy():
             self.root.clipboard_clear()
@@ -501,6 +931,7 @@ class App:
         ttk.Button(row, text="Copy", command=copy).pack(side="left")
 
     def pump(self):
+        changes = []
         try:
             while True:
                 msg = self.q.get_nowait()
@@ -516,11 +947,19 @@ class App:
                     line, proc = msg[1], msg[2]
                     if proc is not None and proc is not self.proc:
                         continue
+                    if line.startswith("@dropdock "):
+                        try:
+                            changes += json.loads(line[len("@dropdock "):])
+                        except ValueError:
+                            pass
+                        continue
                     self.write(line)
                     m = re.match(r"URL: (http://([\d.]+):\d+/\S+)", line)
                     if m:
+                        if self.status.cget("text") == CHANGED:
+                            self.status.configure(text="Changed. Uploads in progress continue by themselves.")
                         where = dict(self.own).get(m.group(2), "")
-                        self.link_row(m.group(1), "(%s)" % where if where else "")
+                        self.link_row(m.group(1), where)
                     m = re.search(r"refused client ([\d.]+)", line)
                     if m and m.group(1) not in self.asked:
                         self.asked.add(m.group(1))
@@ -534,10 +973,16 @@ class App:
                         self.write("--- server stopped (exit code %s). Is the port already in use? Try another "
                                    "port." % msg[1])
                         self.proc = None
-                        self.go.configure(text="Start")
-                        self.state.configure(text="Stopped", foreground=self.fg["stopped"])
+                        self.stopped()
         except queue.Empty:
             pass
+        if changes:
+            if not self.proc:  # read just before the server went away
+                for c in changes:
+                    if c["state"] in ("receiving", "waiting"):
+                        c.update(state="paused", note=HALTED, rate=0)
+            self.files.update_rows(changes)
+            self.show_totals()
         self.root.after(200, self.pump)
 
     def ask_allow(self, ip, name=""):
@@ -547,8 +992,12 @@ class App:
             self.changed()
 
     def quit(self):
+        if self.closing:  # Cmd+Q again while the question is open
+            return
+        self.closing = True
         if self.proc and not messagebox.askyesno(APP, "Stop receiving and close? Unfinished uploads can be "
                                                       "resumed later."):
+            self.closing = False
             return
         self.settings()
         self.stop()

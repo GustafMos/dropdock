@@ -73,7 +73,7 @@ input{position:absolute;opacity:0;width:1px;height:1px;pointer-events:none}
 .top{display:flex;gap:12px;align-items:flex-start}
 .ic{flex:none;color:var(--mut)}.done>.top>.ic,.skipped>.top>.ic{color:var(--acc)}.error>.top>.ic{color:var(--err)}
 .x{flex:1;min-width:0}.n{overflow-wrap:anywhere;font-weight:600}
-.s{color:var(--mut);font-size:14px;margin-top:2px;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+.s::first-letter{text-transform:uppercase}.s{color:var(--mut);font-size:14px;margin-top:2px;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
 .error>.top .s,.retry>.top .s{color:var(--err)}
 .pc{flex:none;color:var(--mut);font-size:14px;font-variant-numeric:tabular-nums}
 .b{height:6px;background:var(--bar);border-radius:3px;margin-top:10px;overflow:hidden}
@@ -201,19 +201,19 @@ function tally(js) {
   return t;
 }
 function paintGroup(g) {
-  const t = tally(g.jobs), extra = t.skipped ? ' - ' + t.skipped + ' already there (skipped)' : '';
+  const t = tally(g.jobs), extra = t.skipped ? ' \u00b7 ' + t.skipped + ' already there (skipped)' : '';
   const first = t.error && g.jobs.find(j => j.state === 'error');
   let state, text;
   if (t.open) {
     state = t.sending ? 'sending' : t.retry ? 'retry' : 'waiting';
     text = t.retry && !t.sending ? g.jobs.find(j => j.state === 'retry').text
-      : (t.done + t.skipped) + ' of ' + files(t.n) + ' - ' + fmt(t.bytes) + ' / ' + fmt(t.size) + extra;
+      : (t.done + t.skipped) + ' of ' + files(t.n) + ' \u00b7 ' + fmt(t.bytes) + ' / ' + fmt(t.size) + extra;
   } else {
     state = t.error ? 'error' : 'done';
-    text = t.done ? 'done - ' + files(t.done) + ' saved on ' + HOST + extra
+    text = t.done ? 'done \u00b7 ' + files(t.done) + ' saved on ' + HOST + extra
       : t.skipped ? 'all ' + files(t.skipped) + ' already there (skipped)' : '';
   }
-  if (t.error) text += (text ? ' - ' : '') + files(t.error) + ' failed: ' + first.name + ': ' + first.text;
+  if (t.error) text += (text ? ' \u00b7 ' : '') + files(t.error) + ' failed: ' + first.name + ': ' + first.text;
   fill(g.el, 'folder', state, text, t.size ? t.bytes / t.size : t.open ? 0 : 1);
   g.again.hidden = !t.skipped || t.open > 0;
 }
@@ -242,8 +242,8 @@ function paintSum() {
   $('sum').hidden = false;
   $('sum-t').textContent = t.open ? 'Sending ' + files(t.n) : t.error ? files(t.error) + ' could not be sent' : 'All done';
   $('sum-p').textContent = Math.floor(f * 100) + '%';
-  $('sum-d').textContent = (t.done + t.skipped) + ' of ' + t.n + ' finished - ' + fmt(t.bytes) + ' / ' + fmt(t.size) +
-    (t.open && rate > 1000 ? ' - ' + (rate / 1e6).toFixed(1) + ' MB/s - ' + left((t.size - t.bytes) / rate) : '');
+  $('sum-d').textContent = (t.done + t.skipped) + ' of ' + t.n + ' finished \u00b7 ' + fmt(t.bytes) + ' / ' + fmt(t.size) +
+    (t.open && rate > 1000 ? ' \u00b7 ' + (rate / 1e6).toFixed(1) + ' MB/s \u00b7 ' + left((t.size - t.bytes) / rate) : '');
   $('sum-b').style.width = (f * 100).toFixed(1) + '%';
 }
 
@@ -395,7 +395,7 @@ function fatal(j, text) {
 }
 async function send(j) {
   const f = j.f, id = {dir: j.dir, name: j.name, size: f.size, fp: j.fp};
-  const finish = (note) => set(j, 'done', 'done - ' + fmt(f.size) + ' saved on ' + HOST + (note ? ' (' + note + ')' : ''));
+  const finish = (note) => set(j, 'done', 'done \u00b7 ' + fmt(f.size) + ' saved on ' + HOST + (note ? ' (' + note + ')' : ''));
   let fails = 0;
   while (true) {
     let s;
@@ -417,9 +417,9 @@ async function send(j) {
       const inFlight = Object.values(flying).reduce((a, b) => a + b, 0);
       const bytes = Math.min(have * CH + inFlight, f.size), sent = sentDone + inFlight;
       const rate = sent / Math.max((Date.now() - t0) / 1000, 0.001);
-      set(j, 'sending', fmt(bytes) + ' / ' + fmt(f.size) + ' - ' + (rate / 1e6).toFixed(1) + ' MB/s' +
-        (rate > 0 ? ' - ' + left((f.size - bytes) / rate) : '') +
-        (reading && !inFlight ? ' - reading the file...' : ''), bytes);
+      set(j, 'sending', fmt(bytes) + ' / ' + fmt(f.size) + ' \u00b7 ' + (rate / 1e6).toFixed(1) + ' MB/s' +
+        (rate > 0 ? ' \u00b7 ' + left((f.size - bytes) / rate) : '') +
+        (reading && !inFlight ? ' \u00b7 reading the file...' : ''), bytes);
     };
     show();
     // if nothing moves for a minute, say so on the page and in the receiver's log
@@ -685,7 +685,7 @@ def save_state(part, size, done):
 
 # ---- progress for the window ------------------------------------------------------------------------------
 class Transfers:
-    """Every file the senders announced or sent, and how far it is. With --events the changes are printed as
+    """Every file the senders announced or sent, and how far it is. With --window the changes are printed as
     '@dropdock [...]' lines, which the launcher turns into its list of incoming files."""
     MAX = 20000
     QUIET = 20  # seconds without data before a file counts as waiting for the sender
@@ -1191,6 +1191,17 @@ def make_servers(binds, port, allow, dest, key, library=None, host_label=None):
     return servers
 
 
+def stop_with_window():
+    """The launcher holds the other end of stdin: when it is gone, however it went, stop too. Otherwise the
+    server would keep running unseen and hold the port. Unfinished uploads resume, as after a power cut."""
+    try:
+        while os.read(0, 1024):
+            pass
+    except OSError:
+        return  # no usable stdin: nothing to watch
+    os._exit(0)
+
+
 def main(argv=None):
     for stream in (sys.stdout, sys.stderr):  # never crash on a file name the console can't show
         try:
@@ -1211,7 +1222,7 @@ def main(argv=None):
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--key", default=None, help="secret part of the link (default: a new random one)")
     ap.add_argument("--name", default=None, help="name shown on the page (default: this computer's name)")
-    ap.add_argument("--events", action="store_true", help=argparse.SUPPRESS)  # progress lines for the launcher
+    ap.add_argument("--window", action="store_true", help=argparse.SUPPRESS)  # started by launcher.py
     ap.add_argument("--version", action="version", version="dropdock " + __version__)
     a = ap.parse_args(argv)
     dest = os.path.abspath(os.path.expanduser(a.dest))
@@ -1235,7 +1246,8 @@ def main(argv=None):
         print(f"URL: http://{b}:{a.port}/{key}/", flush=True)
     free = shutil.disk_usage(dest).free
     print(f"saving to {dest}  ({free / 1e9:.0f} GB free), allowed clients: {', '.join(a.allow)}", flush=True)
-    if a.events:
+    if a.window:
+        threading.Thread(target=stop_with_window, daemon=True).start()
         threading.Thread(target=servers[0].transfers.print_forever, daemon=True).start()
     for srv in servers[1:]:
         threading.Thread(target=srv.serve_forever, daemon=True).start()
