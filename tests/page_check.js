@@ -50,7 +50,7 @@ const CH = 16 << 20;
     }
   }
   await page.setInputFiles('#p', src);
-  await page.waitForFunction(() => /done|could not|error/.test(document.querySelector('.f .s')?.textContent || ''), null, { timeout: 60000 });
+  await page.waitForFunction(() => /done|could not|error/i.test(document.querySelector('.f .s')?.textContent || ''), null, { timeout: 60000 });
   const status = await page.textContent('.f .s');
   await browser.close(); srv.kill();
   const out = path.join(tmp, 'out', 'big.bin');

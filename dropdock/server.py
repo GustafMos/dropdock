@@ -2,7 +2,7 @@
 
     python server.py --allow 192.168.1.0/24 --dest ~/Downloads/dropdock
 
-Open the printed link on the other device (phone, laptop, tablet), pick files, and they upload as 16 MB
+Open the printed link on the other device (phone, laptop, tablet), pick files or a folder, and they upload as 16 MB
 pieces, 4 at a time, over kept-alive connections. If the connection drops or the tab reloads, pick the same
 files again and only the missing pieces are sent. Partial data lives in <dest>/.partial/<name>.<size>.part
 (plus a .json sidecar listing the pieces that arrived) and is moved to <dest>/<name> only when every piece
@@ -15,6 +15,8 @@ the URL. Traffic is plain HTTP: use it on a network you trust, or over a VPN suc
 This file has no dependencies outside the Python standard library and can be copied and run on its own.
 """
 import argparse
+import collections
+import hashlib
 import html
 import ipaddress
 import json
@@ -37,25 +39,66 @@ LOCK = threading.Lock()
 SAMPLE_N, SAMPLE_L = 12, 65536
 MAX_SIZE = 1 << 42   # 4 TB per file
 MAX_CONN = 64        # connections served at once
+SMALL = 1 << 20      # files in a folder below this size are only skipped if they are already in place
 
-PAGE = r"""<!doctype html><html><head><meta charset="utf-8">
+PAGE = r"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark light">
 <title>Send to __HOST__</title>
 <style>
-:root{--bg:#111;--fg:#eee;--mut:#999;--acc:#4caf50;--bar:#333;--err:#ff6b6b}
-@media (prefers-color-scheme: light){:root{--bg:#fafafa;--fg:#111;--mut:#666;--bar:#ddd;--err:#c62828}}
-body{background:var(--bg);color:var(--fg);font:16px system-ui,sans-serif;margin:0 auto;padding:16px;max-width:640px}
-h1{font-size:20px;margin:0 0 4px}p{color:var(--mut);margin:4px 0 14px}
-label.pick{display:block;background:var(--acc);color:#000;text-align:center;padding:16px;border-radius:10px;font-weight:600;cursor:pointer}
-input{display:none}.f{margin:14px 0;padding:10px;border:1px solid var(--bar);border-radius:8px}
-.n{word-break:break-all;font-weight:600}.s{color:var(--mut);font-size:14px;margin-top:4px}
-.b{height:8px;background:var(--bar);border-radius:4px;margin-top:8px;overflow:hidden}
-.b i{display:block;height:100%;width:0;background:var(--acc)}.e{color:var(--err)}
-button{margin-left:6px}
+:root{--bg:#101412;--card:#181e1b;--fg:#edf2ee;--mut:#98a49c;--line:#2a332e;--bar:#2a332e;--acc:#56c271;--on:#07210f;--soft:#1c2b21;--err:#ff8078}
+@media (prefers-color-scheme: light){:root{--bg:#f4f6f4;--card:#fff;--fg:#17201a;--mut:#5d6a61;--line:#dde3de;--bar:#e3e9e4;--acc:#1f8543;--on:#fff;--soft:#e6f3ea;--err:#bf2b23}}
+*{box-sizing:border-box}
+body{background:var(--bg);color:var(--fg);font:16px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif;margin:0 auto;padding:28px 16px 48px;max-width:680px}
+svg{display:block;width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+h1{font-size:26px;line-height:1.2;letter-spacing:-.01em;margin:0 0 20px;overflow-wrap:anywhere}
+.tip{color:var(--mut);font-size:14px;margin:12px 2px 0}
+.warn{color:var(--err);margin:0 0 16px}
+.zone{background:var(--card);border:1.5px dashed var(--line);border-radius:16px;padding:20px}
+.zone.over{border-color:var(--acc);background:var(--soft)}
+.picks{display:flex;gap:10px;flex-wrap:wrap}
+label.pick{flex:1 1 180px;display:flex;align-items:center;justify-content:center;gap:10px;min-height:56px;padding:12px 16px;border-radius:12px;font-weight:600;cursor:pointer;background:var(--acc);color:var(--on)}
+label.pick.alt{background:var(--soft);color:var(--fg)}
+label.pick:hover{filter:brightness(1.07)}
+label.pick:focus-within,button:focus-visible{outline:2px solid var(--fg);outline-offset:2px}
+input{position:absolute;opacity:0;width:1px;height:1px;pointer-events:none}
+.drop{display:none;color:var(--mut);font-size:14px;text-align:center;margin:14px 0 0}
+@media (hover:hover) and (pointer:fine){.drop{display:block}}
+#sum{position:sticky;top:0;z-index:1;background:var(--bg);padding:16px 0 12px;margin-top:8px}
+#sum .t{display:flex;justify-content:space-between;gap:12px;font-weight:600}
+#sum .d{color:var(--mut);font-size:14px;font-variant-numeric:tabular-nums}
+[hidden]{display:none!important}
+#list{margin-top:16px}#sum:not([hidden])+#list{margin-top:0}
+.f{margin:0 0 10px;padding:14px;background:var(--card);border:1px solid var(--line);border-radius:14px}
+.top{display:flex;gap:12px;align-items:flex-start}
+.ic{flex:none;color:var(--mut)}.done>.top>.ic,.skipped>.top>.ic{color:var(--acc)}.error>.top>.ic{color:var(--err)}
+.x{flex:1;min-width:0}.n{overflow-wrap:anywhere;font-weight:600}
+.s{color:var(--mut);font-size:14px;margin-top:2px;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+.error>.top .s,.retry>.top .s{color:var(--err)}
+.pc{flex:none;color:var(--mut);font-size:14px;font-variant-numeric:tabular-nums}
+.b{height:6px;background:var(--bar);border-radius:3px;margin-top:10px;overflow:hidden}
+.b i{display:block;height:100%;width:0;background:var(--acc);border-radius:3px;transition:width .2s}
+.error>.b i{background:var(--err)}
+@media (prefers-reduced-motion:reduce){.b i{transition:none}}
+.acts{display:flex;gap:8px;flex-wrap:wrap}.acts button{margin-top:10px}
+button{font:inherit;font-size:14px;font-weight:600;color:var(--fg);background:var(--soft);border:0;border-radius:8px;padding:8px 12px;min-height:36px;cursor:pointer}
+.in{margin-top:12px;max-height:50vh;overflow:auto;border-top:1px solid var(--line)}
+.in .f{border:0;border-radius:0;margin:0;padding:10px 2px;background:none}.in .ic{display:none}.in .n{font-weight:500;font-size:14px}
 </style></head><body>
+<svg style="display:none"><symbol id="i-file" viewBox="0 0 24 24"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z M14 3v5h5"/></symbol>
+<symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></symbol>
+<symbol id="i-ok" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></symbol>
+<symbol id="i-bad" viewBox="0 0 24 24"><path d="M12 7v6 M12 16.8v.2"/><circle cx="12" cy="12" r="9"/></symbol></svg>
 <h1>Send to __HOST__</h1>
-<p>Keep this tab open and the screen on while it runs. If it stops, pick the same files again and it continues where it left off.</p>
-<label class="pick">Choose files<input id="p" type="file" multiple></label>
+<div class="zone" id="zone">
+<div class="picks">
+<label class="pick"><svg><use href="#i-file"/></svg>Choose files<input id="p" type="file" multiple></label>
+<label class="pick alt" id="dirpick"><svg><use href="#i-folder"/></svg>Choose a folder<input id="pd" type="file" webkitdirectory multiple></label>
+</div>
+<p class="drop">or drop files and folders here</p>
+</div>
+<p class="tip">Keep this tab open and the screen on while it runs. If it stops, pick the same files or folder again and it continues where it left off.</p>
+<div id="sum" hidden><div class="t"><span id="sum-t"></span><span id="sum-p"></span></div><div class="d" id="sum-d"></div><div class="b"><i id="sum-b"></i></div></div>
 <div id="list"></div>
 <script>
 const KEY = location.pathname.split('/')[1];
@@ -67,17 +110,25 @@ window.onunhandledrejection = (e) => log('JS rejection: ' + (e.reason && e.reaso
 document.addEventListener('visibilitychange', () => log('page ' + document.visibilityState));
 log('page loaded: ' + navigator.userAgent);
 if (/Firefox/.test(navigator.userAgent) && /Android/.test(navigator.userAgent)) {
-  const w = document.createElement('p'); w.className = 'e';
+  const w = document.createElement('p'); w.className = 'warn';
   w.textContent = 'Firefox for Android copies every picked file before uploading, so big files freeze it. Open this link in Chrome or Samsung Internet instead.';
   document.querySelector('h1').after(w);
 }
-document.getElementById('p').onclick = () => log('file picker opened');
+const $ = (id) => document.getElementById(id);
+$('p').onclick = () => log('file picker opened');
+$('pd').onclick = () => log('folder picker opened');
+if (!('webkitdirectory' in $('pd'))) $('dirpick').hidden = true;  // this browser can't pick folders
+// names this page in the receiving window, which marks its files as interrupted when the page closes
+const TAB = Math.random().toString(36).slice(2, 12);
+addEventListener('pagehide', () => { try { navigator.sendBeacon('/' + KEY + '/bye?tab=' + TAB); } catch (e) {} });
 const PAR = 4;  // pieces in flight at once
+const PIECE = 16 << 20;
 const q = (o) => Object.entries(o).map(([k, v]) => k + '=' + encodeURIComponent(v)).join('&');
-const fmt = (b) => b > 1e9 ? (b / 1e9).toFixed(2) + ' GB' : (b / 1e6).toFixed(0) + ' MB';
+const fmt = (b) => b >= 1e9 ? (b / 1e9).toFixed(2) + ' GB' : b >= 1e6 ? (b / 1e6).toFixed(0) + ' MB' : Math.ceil(b / 1e3) + ' KB';
+const left = (sec) => sec < 60 ? 'under a minute left' : sec < 5400 ? Math.ceil(sec / 60) + ' min left' : (sec / 3600).toFixed(1) + ' h left';
+const files = (n) => n + (n === 1 ? ' file' : ' files');
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
-const bad = (el, text) => { el.innerHTML = '<span class="e"></span>'; el.firstChild.textContent = text; };
-let queue = [], running = false, checking = Promise.resolve();
+let queue = [], load = 0, checking = Promise.resolve();
 const streamed = new WeakSet();  // files that must be read through File.stream() (see send)
 // Same sample positions as the server: N blocks of L bytes spread evenly over the file (whole file if small).
 const N = 12, L = 65536;
@@ -95,47 +146,213 @@ function sampleBlob(f) {
   for (let i = 0; i < N; i++) { const o = Math.floor(i * (f.size - L) / (N - 1)); parts.push(f.slice(o, o + L)); }
   return new Blob(parts);
 }
-document.getElementById('p').onchange = (e) => {
-  const picked = [...e.target.files];
-  log('picked ' + picked.length + ' file(s): ' + picked.map(f => f.name + ' ' + fmt(f.size)).join(', '));
+// ---- what the page shows. A job is one file; files picked as a folder share one card.
+const jobs = [], groups = [], dirty = new Set();
+let painting = false, moved = 0, marks = [];  // marks: [time, bytes sent] of the last seconds, for the speed
+const icon = (el, name) => { if (el._i !== name) { el._i = name; el.innerHTML = '<svg><use href="#i-' + name + '"/></svg>'; } };
+function card(name, kind) {
+  const d = document.createElement('div'); d.className = 'f';
+  d.innerHTML = '<div class="top"><span class="ic"></span><div class="x"><div class="n"></div><div class="s"></div></div>' +
+                '<span class="pc"></span></div><div class="b"><i></i></div><div class="acts"></div>';
+  d.querySelector('.n').textContent = name;
+  icon(d.querySelector('.ic'), kind);
+  return d;
+}
+function fill(d, kind, state, text, frac) {
+  d.className = 'f ' + state;
+  d.querySelector('.s').textContent = text;
+  d.querySelector('.b i').style.width = (frac * 100).toFixed(1) + '%';
+  d.querySelector('.pc').textContent = state === 'sending' || state === 'retry' ? Math.floor(frac * 100) + '%' : '';
+  icon(d.querySelector('.ic'), state === 'done' || state === 'skipped' ? 'ok' : state === 'error' ? 'bad' : kind);
+}
+const button = (d, text, act) => {
+  const b = document.createElement('button'); b.textContent = text; b.onclick = () => act(b);
+  d.querySelector('.acts').appendChild(b); return b;
+};
+const over = (j) => j.state === 'done' || j.state === 'skipped';
+const frac = (j) => over(j) ? 1 : j.f.size ? j.bytes / j.f.size : 0;
+function set(j, state, text, bytes) {
+  j.state = state; j.text = text;
+  if (bytes !== undefined) j.bytes = bytes;
+  if (over(j)) j.bytes = j.f.size;
+  dirty.add(j);
+  // drawn at most once per frame: a folder can hold thousands of files
+  if (!painting) { painting = true; requestAnimationFrame(paint); }
+}
+function paint() {
+  painting = false;
+  const gs = new Set();
+  for (const j of dirty) {
+    if (j.el) {
+      fill(j.el, 'file', j.state, j.text, frac(j));
+      if (j.state !== 'skipped') j.el.querySelector('.acts').textContent = '';
+      else if (!j.el.querySelector('button')) button(j.el, 'Send anyway', () => again([j]));
+    }
+    if (j.group) gs.add(j.group);
+  }
+  dirty.clear();
+  gs.forEach(paintGroup);
+  paintSum();
+}
+function tally(js) {
+  const t = {n: js.length, size: 0, bytes: 0, done: 0, skipped: 0, error: 0, sending: 0, retry: 0, checking: 0, waiting: 0};
+  for (const j of js) { t.size += j.f.size; t.bytes += j.bytes; t[j.state]++; if (j.state === 'error') t.bytes -= j.bytes; }
+  t.open = t.n - t.done - t.skipped - t.error;
+  return t;
+}
+function paintGroup(g) {
+  const t = tally(g.jobs), extra = t.skipped ? ' - ' + t.skipped + ' already there (skipped)' : '';
+  const first = t.error && g.jobs.find(j => j.state === 'error');
+  let state, text;
+  if (t.open) {
+    state = t.sending ? 'sending' : t.retry ? 'retry' : 'waiting';
+    text = t.retry && !t.sending ? g.jobs.find(j => j.state === 'retry').text
+      : (t.done + t.skipped) + ' of ' + files(t.n) + ' - ' + fmt(t.bytes) + ' / ' + fmt(t.size) + extra;
+  } else {
+    state = t.error ? 'error' : 'done';
+    text = t.done ? 'done - ' + files(t.done) + ' saved on ' + HOST + extra
+      : t.skipped ? 'all ' + files(t.skipped) + ' already there (skipped)' : '';
+  }
+  if (t.error) text += (text ? ' - ' : '') + files(t.error) + ' failed: ' + first.name + ': ' + first.text;
+  fill(g.el, 'folder', state, text, t.size ? t.bytes / t.size : t.open ? 0 : 1);
+  g.again.hidden = !t.skipped || t.open > 0;
+}
+function toggleGroup(g) {
+  let box = g.el.querySelector('.in');
+  if (box) { box.remove(); g.jobs.forEach(j => { j.el = null; }); g.show.textContent = 'Show files'; return; }
+  box = document.createElement('div'); box.className = 'in';
+  const rank = {error: 0, retry: 1, sending: 1}, r = (j) => rank[j.state] ?? 2;
+  const some = g.jobs.slice().sort((a, b) => r(a) - r(b)).slice(0, 300);
+  for (const j of some) {
+    j.el = card((j.dir + '/' + j.name).slice(g.name.length + 1), 'file');
+    box.appendChild(j.el); set(j, j.state, j.text);
+  }
+  if (g.jobs.length > some.length) {
+    const m = document.createElement('p'); m.className = 'tip'; m.textContent = 'and ' + files(g.jobs.length - some.length) + ' more';
+    box.appendChild(m);
+  }
+  g.el.appendChild(box); g.show.textContent = 'Hide files';
+}
+function paintSum() {
+  if (jobs.length < 2) return;
+  const t = tally(jobs), now = Date.now(), f = t.size ? t.bytes / t.size : t.open ? 0 : 1;
+  marks.push([now, moved]);
+  while (marks.length > 2 && now - marks[0][0] > 8000) marks.shift();
+  const rate = (moved - marks[0][1]) / Math.max((now - marks[0][0]) / 1000, 0.5);
+  $('sum').hidden = false;
+  $('sum-t').textContent = t.open ? 'Sending ' + files(t.n) : t.error ? files(t.error) + ' could not be sent' : 'All done';
+  $('sum-p').textContent = Math.floor(f * 100) + '%';
+  $('sum-d').textContent = (t.done + t.skipped) + ' of ' + t.n + ' finished - ' + fmt(t.bytes) + ' / ' + fmt(t.size) +
+    (t.open && rate > 1000 ? ' - ' + (rate / 1e6).toFixed(1) + ' MB/s - ' + left((t.size - t.bytes) / rate) : '');
+  $('sum-b').style.width = (f * 100).toFixed(1) + '%';
+}
+
+// ---- picking files and folders
+$('p').onchange = $('pd').onchange = (e) => {
+  const picked = [...e.target.files].map(f => ({f, path: f.webkitRelativePath || f.name}));
   e.target.value = '';
-  const jobs = picked.map(f => {
-    const d = document.createElement('div'); d.className = 'f';
-    d.innerHTML = '<div class="n"></div><div class="s"></div><div class="b"><i></i></div>';
-    d.querySelector('.n').textContent = f.name;
-    d.querySelector('.s').textContent = 'checking whether ' + HOST + ' already has it...';
-    document.getElementById('list').appendChild(d);
-    return {f, d};
-  });
-  // check every picked file first (fast), then upload only the ones the computer doesn't have
-  checking = checking.then(async () => {
-    for (const j of jobs) {
-      const st = j.d.querySelector('.s');
-      let r = null, body = null;
-      try { body = new Uint8Array(await sampleBlob(j.f).arrayBuffer()); j.fp = cyrb53(body); }
-      catch (err) {
-        // Some browsers (Safari with files over 4 GB) can't read parts of the file: skip the check, don't
-        // send a body the browser can't read (that only makes the connection drop).
-        j.fp = ''; log('could not read samples of ' + j.f.name + ': ' + (err.name || '') + ' ' + (err.message || err));
-      }
-      for (let t = 0; t < 5 && !r && body; t++) {
-        try { r = await call('/check?' + q({name: j.f.name, size: j.f.size}), {method: 'POST', body: body}); }
-        catch (err) { log('check failed: ' + err.message); st.innerHTML = '<span class="e">check failed, retrying...</span>'; await sleep(2000); }
-      }
-      if (r && r.dup) {
-        j.d.querySelector('i').style.width = '100%';
-        st.textContent = 'already there as ' + r.dup + ' (skipped)';
-        const b = document.createElement('button'); b.textContent = 'send anyway';
-        b.onclick = () => { b.remove(); st.textContent = 'waiting'; queue.push(j); if (!running) run(); };
-        st.appendChild(b);
-      } else {
-        st.textContent = 'waiting';
-        queue.push(j);
-        if (!running) run();
+  add(picked);
+};
+const zone = $('zone');
+let hover = 0;
+const dragsFiles = (e) => e.dataTransfer && [...e.dataTransfer.types].includes('Files');
+addEventListener('dragenter', (e) => { if (dragsFiles(e)) { hover++; zone.classList.add('over'); } });
+addEventListener('dragleave', (e) => { if (dragsFiles(e) && --hover <= 0) { hover = 0; zone.classList.remove('over'); } });
+addEventListener('dragover', (e) => { if (dragsFiles(e)) e.preventDefault(); });
+addEventListener('drop', async (e) => {
+  if (!dragsFiles(e)) return;
+  e.preventDefault(); hover = 0; zone.classList.remove('over');
+  // the dropped items are only readable during this event: take them all before the first await
+  const got = [...e.dataTransfer.items].filter(i => i.kind === 'file')
+    .map(i => ({entry: i.webkitGetAsEntry && i.webkitGetAsEntry(), f: i.getAsFile()}));
+  const out = [];
+  for (const g of got) {
+    if (g.entry && g.entry.isDirectory) await walk(g.entry, out);
+    else if (g.f) out.push({f: g.f, path: g.f.name});
+  }
+  add(out);
+});
+async function walk(dir, out) {
+  try {
+    const reader = dir.createReader();
+    while (true) {  // readEntries hands out at most 100 entries at a time
+      const part = await new Promise((ok, no) => reader.readEntries(ok, no));
+      if (!part.length) break;
+      for (const x of part) {
+        if (x.isDirectory) await walk(x, out);
+        else out.push({f: await new Promise((ok, no) => x.file(ok, no)), path: x.fullPath.replace(/^\//, '')});
       }
     }
-  });
-};
+  } catch (err) { log('could not read all of folder ' + dir.fullPath + ': ' + (err.message || err)); alertRow(dir.name); }
+}
+function alertRow(name) {
+  const d = card(name, 'folder');
+  fill(d, 'folder', 'error', 'this browser could not read everything in this folder - drop it again to retry', 0);
+  $('list').prepend(d);
+}
+const JUNK = /^(\.DS_Store|Thumbs\.db|desktop\.ini|\._.*)$/i;  // what the OS leaves in folders
+function add(picked) {
+  const fresh = [], byTop = new Map();
+  for (const {f, path} of picked) {
+    const cut = path.lastIndexOf('/'), dir = cut < 0 ? '' : path.slice(0, cut), name = path.slice(cut + 1);
+    if (dir && JUNK.test(name)) continue;
+    const j = {f, dir, name, fp: '', state: 'checking', text: '', bytes: 0, group: null, el: null};
+    fresh.push(j);
+    if (dir) {
+      const top = dir.split('/')[0];
+      if (!byTop.has(top)) byTop.set(top, []);
+      byTop.get(top).push(j);
+    }
+  }
+  log('picked ' + files(fresh.length) + ' (' + fmt(fresh.reduce((a, j) => a + j.f.size, 0)) + '): ' +
+      fresh.slice(0, 20).map(j => (j.dir ? j.dir + '/' : '') + j.name + ' ' + fmt(j.f.size)).join(', '));
+  if (!fresh.length) return;
+  for (const [name, js] of byTop) {
+    const g = {name, jobs: js, el: card(name, 'folder')};
+    g.show = button(g.el, 'Show files', () => toggleGroup(g));
+    g.again = button(g.el, 'Send skipped files anyway', () => again(g.jobs.filter(j => j.state === 'skipped')));
+    g.again.hidden = true;
+    js.forEach(j => { j.group = g; });
+    groups.push(g); $('list').appendChild(g.el);
+  }
+  for (const j of fresh) {
+    if (!j.group) { j.el = card(j.name, 'file'); $('list').appendChild(j.el); }
+    jobs.push(j);
+    set(j, 'checking', 'checking whether ' + HOST + ' already has it...');
+  }
+  checking = checking.then(() => check(fresh));
+}
+function again(js) { js.forEach(j => { set(j, 'waiting', 'waiting', 0); queue.push(j); }); run(); }
+// Tell the receiving window what is coming, then ask for every file whether it is already there and send
+// the ones that aren't. Several checks run at once: a folder can hold thousands of files.
+async function check(js) {
+  for (let i = 0; i < js.length; i += 500) {
+    const list = js.slice(i, i + 500).map(j => [j.dir, j.name, j.f.size]);
+    try { await call('/announce?tab=' + TAB, {method: 'POST', body: JSON.stringify(list)}); }
+    catch (err) { log('announce failed: ' + err.message); }  // only the receiving window's list needs it
+  }
+  let at = 0;
+  const lane = async () => { while (at < js.length) await checkOne(js[at++]); };
+  await Promise.all([lane(), lane(), lane(), lane()]);
+}
+async function checkOne(j) {
+  let r = null, body = null;
+  try { body = new Uint8Array(await sampleBlob(j.f).arrayBuffer()); j.fp = cyrb53(body); }
+  catch (err) {
+    // Some browsers (Safari with files over 4 GB) can't read parts of the file: skip the check, don't
+    // send a body the browser can't read (that only makes the connection drop).
+    log('could not read samples of ' + j.name + ': ' + (err.name || '') + ' ' + (err.message || err));
+  }
+  for (let t = 0; t < 5 && !r && body; t++) {
+    try { r = await call('/check?' + q({dir: j.dir, name: j.name, size: j.f.size}), {method: 'POST', body: body}); }
+    catch (err) {
+      if (err.status === 400) break;  // a name it won't take: sending it shows the reason
+      log('check failed: ' + err.message); set(j, 'retry', 'check failed, retrying...'); await sleep(2000);
+    }
+  }
+  if (r && r.dup) set(j, 'skipped', 'already there as ' + r.dup + ' (skipped)');
+  else { set(j, 'waiting', 'waiting'); queue.push(j); run(); }
+}
 async function call(path, opts) {
   const r = await fetch('/' + KEY + path, opts);
   if (!r.ok) {
@@ -162,23 +379,31 @@ function putPiece(path, body, onProgress) {
     x.send(body);
   });
 }
-async function run() {
-  running = true;
-  while (queue.length) { const j = queue.shift(); await send(j.f, j.d, j.fp); }
-  running = false;
+// Big files go one at a time, 4 pieces at once. Files of a single piece go 4 at a time instead, so a folder
+// of small files doesn't wait for one round trip after another.
+function run() {
+  while (queue.length) {
+    const j = queue[0], w = j.f.size > PIECE ? PAR : 1;
+    if (load && load + w > PAR) return;
+    queue.shift(); load += w;
+    send(j).catch(err => fatal(j, 'unexpected error: ' + (err.message || err))).then(() => { load -= w; run(); });
+  }
 }
-async function send(f, d, fp) {
-  const st = d.querySelector('.s'), bar = d.querySelector('i');
-  const id = {name: f.name, size: f.size, fp: fp || ''};
-  const finish = (note) => { bar.style.width = '100%'; st.textContent = 'done - ' + fmt(f.size) + ' saved on ' + HOST + (note ? ' (' + note + ')' : ''); };
+function fatal(j, text) {
+  set(j, 'error', text);
+  call('/fail?' + q({dir: j.dir, name: j.name, size: j.f.size}), {method: 'POST', body: text}).catch(() => {});
+}
+async function send(j) {
+  const f = j.f, id = {dir: j.dir, name: j.name, size: f.size, fp: j.fp};
+  const finish = (note) => set(j, 'done', 'done - ' + fmt(f.size) + ' saved on ' + HOST + (note ? ' (' + note + ')' : ''));
   let fails = 0;
   while (true) {
     let s;
     try { s = await call('/status?' + q(id)); fails = 0; }
     catch (err) {
-      if (err.status === 400 || err.status === 507) { bad(st, err.message); return; }
+      if (err.status === 400 || err.status === 507) { fatal(j, err.message); return; }
       fails++;
-      bad(st, HOST + ' not reachable, retrying (' + fails + ')...');
+      set(j, 'retry', HOST + ' not reachable, retrying (' + fails + ')...');
       await sleep(Math.min(30000, 1000 * fails));
       continue;
     }
@@ -187,15 +412,14 @@ async function send(f, d, fp) {
     let have = total - todo.length, errs = 0, result = null, sentDone = 0, reading = 0, traced = 0;
     const flying = {};  // piece index -> bytes of it sent so far
     const t0 = Date.now();
-    log('sending ' + f.name + ': ' + todo.length + ' of ' + total + ' pieces missing');
+    if (total > 1) log('sending ' + f.name + ': ' + todo.length + ' of ' + total + ' pieces missing');
     const show = () => {
       const inFlight = Object.values(flying).reduce((a, b) => a + b, 0);
       const bytes = Math.min(have * CH + inFlight, f.size), sent = sentDone + inFlight;
       const rate = sent / Math.max((Date.now() - t0) / 1000, 0.001);
-      bar.style.width = (bytes / Math.max(f.size, 1) * 100).toFixed(1) + '%';
-      st.textContent = fmt(bytes) + ' / ' + fmt(f.size) + ' - ' + (rate / 1e6).toFixed(1) + ' MB/s' +
-        (rate > 0 ? ' - ' + Math.ceil((f.size - bytes) / rate / 60) + ' min left' : '') +
-        (reading && !inFlight ? ' - reading the file...' : '');
+      set(j, 'sending', fmt(bytes) + ' / ' + fmt(f.size) + ' - ' + (rate / 1e6).toFixed(1) + ' MB/s' +
+        (rate > 0 ? ' - ' + left((f.size - bytes) / rate) : '') +
+        (reading && !inFlight ? ' - reading the file...' : ''), bytes);
     };
     show();
     // if nothing moves for a minute, say so on the page and in the receiver's log
@@ -257,7 +481,7 @@ async function send(f, d, fp) {
     const worker = async () => {
       while (!result) {
         let p;
-        const trace = traced++ < 4;  // timings for the first pieces show where a slow upload stalls
+        const trace = total > 1 && traced++ < 4;  // timings for the first pieces show where a slow upload stalls
         const tr = Date.now();
         reading++; show();
         // read the piece first: a file the browser can't read is not a network problem and must say so
@@ -275,7 +499,7 @@ async function send(f, d, fp) {
         if (trace) log('piece ' + i + ' read in ' + ((ts - tr) / 1000).toFixed(1) + ' s' + (next ? ' (stream)' : ''));
         try {
           flying[i] = 0;
-          const r = await putPiece('/put?' + q({...id, index: i}), buf, (n) => { flying[i] = n; show(); });
+          const r = await putPiece('/put?' + q({...id, index: i}), buf, (n) => { moved += n - flying[i]; flying[i] = n; show(); });
           if (trace) log('piece ' + i + ' sent in ' + ((Date.now() - ts) / 1000).toFixed(1) + ' s');
           delete flying[i]; sentDone += buf.byteLength;
           errs = 0; have = Math.max(have, r.have_chunks ?? have + 1); show();
@@ -285,14 +509,14 @@ async function send(f, d, fp) {
           if (err.status === 400 || err.status === 500 || err.status === 507) { result = {fatal: err.message}; break; }
           retry.push(p); errs++;  // keep the bytes: a streamed piece can't be read again
           if (errs === 1 || errs % 10 === 0) log('piece ' + i + ' failed: ' + err.message + ' (' + errs + ')');
-          st.innerHTML = '<span class="e">connection lost, retrying (' + errs + ')...</span>';
+          set(j, 'retry', 'connection lost, retrying (' + errs + ')...');
           await sleep(Math.min(30000, 1000 * errs));
         }
       }
     };
     await Promise.all(Array.from({length: PAR}, worker));
     clearInterval(watch);
-    if (result && result.fatal) { bad(st, result.fatal + ' - pick the file again to retry'); return; }
+    if (result && result.fatal) { fatal(j, result.fatal + ' - pick it again to retry'); return; }
     if (result) return finish(result.note);
     // otherwise ask the server again what is still missing
   }
@@ -309,8 +533,18 @@ def clean(text, limit=300):
     return re.sub(r"[\x00-\x1f\x7f]", " ", str(text))[:limit]
 
 
+_out = threading.Lock()
+
+
+def emit(line):
+    """One whole line to the console or to the launcher's pipe, never mixed with another thread's."""
+    with _out:
+        sys.stdout.write(line + "\n")
+        sys.stdout.flush()
+
+
 def say(*parts):
-    print(stamp(), *parts, flush=True)
+    emit(" ".join([stamp(), *map(str, parts)]))
 
 
 # ---- duplicate check -------------------------------------------------------------------------------------
@@ -400,6 +634,14 @@ def safe_name(n):
     return n
 
 
+def safe_dir(d):
+    """The folder a file was picked from ('Trip/day 1'), made safe to create inside the destination."""
+    parts = [p for p in d.split("/") if p]
+    if len(parts) > 40:
+        raise ValueError("too many nested folders")
+    return "/".join(safe_name(p.replace("\\", "_")) for p in parts)
+
+
 def n_chunks(size):
     return max(1, -(-size // CHUNK))
 
@@ -439,6 +681,107 @@ def save_state(part, size, done):
         fh.flush()
         os.fsync(fh.fileno())
     os.replace(tmp, part + ".json")
+
+
+# ---- progress for the window ------------------------------------------------------------------------------
+class Transfers:
+    """Every file the senders announced or sent, and how far it is. With --events the changes are printed as
+    '@dropdock [...]' lines, which the launcher turns into its list of incoming files."""
+    MAX = 20000
+    QUIET = 20  # seconds without data before a file counts as waiting for the sender
+
+    def __init__(self):
+        self.lock, self.rows, self.changed = threading.Lock(), {}, set()
+
+    def _row(self, key):
+        r = self.rows.get(key)
+        if r is None:
+            if len(self.rows) >= self.MAX:
+                for k in [k for k, r in self.rows.items() if r["state"] in ("done", "skipped", "failed")]:
+                    del self.rows[k]
+                    self.changed.discard(k)
+                while len(self.rows) >= self.MAX:
+                    k = next(iter(self.rows))
+                    del self.rows[k]
+                    self.changed.discard(k)
+            r = self.rows[key] = {"state": "waiting", "have": 0, "fly": {}, "note": "", "tab": "", "moved": 0,
+                                  "last": 0.0, "marks": collections.deque()}
+        self.changed.add(key)
+        return r
+
+    def announce(self, keys, tab):
+        with self.lock:
+            for key in keys:
+                self._row(key).update(state="waiting", note="", tab=tab)
+
+    def have(self, key, n):
+        """`n` bytes of this file are safely on disk and more are coming."""
+        with self.lock:
+            self._row(key).update(state="receiving", have=n, note="", last=time.time())
+
+    def piece(self, key, token, n):
+        """`n` more bytes of the piece `token` arrived; None: that piece is over (stored or dropped)."""
+        with self.lock:
+            r = self._row(key)
+            if n is None:
+                r["fly"].pop(token, None)
+                return
+            r["fly"][token] = r["fly"].get(token, 0) + n
+            r["moved"] += n
+            r["last"] = time.time()
+            if r["state"] not in ("done", "receiving"):
+                r.update(state="receiving", note="")
+
+    def end(self, key, state, note=""):
+        with self.lock:
+            r = self._row(key)
+            r.update(state=state, note=note)
+            if state in ("done", "skipped"):
+                r["have"] = key[3]
+
+    def bye(self, client, tab):
+        """The page was closed: what it hadn't finished stays as it is until the files are picked again."""
+        with self.lock:
+            for key, r in self.rows.items():
+                if key[0] == client and r["tab"] == tab and r["state"] in ("waiting", "receiving"):
+                    r.update(state="paused", note="the sender closed the page")
+                    self.changed.add(key)
+
+    def changes(self, now=None):
+        """What changed since the last call, as plain dicts."""
+        now = now or time.time()
+        out = []
+        with self.lock:
+            keep = set()
+            for key in self.changed:
+                r = self.rows[key]
+                state, note, rate = r["state"], r["note"], 0
+                marks = r["marks"]
+                if state == "receiving":
+                    marks.append((now, r["moved"]))
+                    while len(marks) > 2 and now - marks[0][0] > 5:
+                        marks.popleft()
+                    dt = now - marks[0][0]
+                    rate = (r["moved"] - marks[0][1]) / dt if dt > 0 else 0
+                    if now - r["last"] > self.QUIET:
+                        state, note, rate = "paused", "waiting for the sender", 0
+                    else:
+                        keep.add(key)  # the speed changes even when no data comes
+                else:
+                    marks.clear()
+                client, folder, name, size = key
+                got = r["have"] if state in ("done", "skipped") else min(size, r["have"] + sum(r["fly"].values()))
+                out.append({"from": client, "dir": folder, "name": name, "size": size, "got": got,
+                            "state": state, "note": note, "rate": int(rate)})
+            self.changed = keep
+        return out
+
+    def print_forever(self, every=0.25):
+        while True:
+            time.sleep(every)
+            ch = self.changes()
+            for i in range(0, len(ch), 200):
+                emit("@dropdock " + json.dumps(ch[i:i + 200]))
 
 
 # ---- HTTP ------------------------------------------------------------------------------------------------
@@ -493,20 +836,32 @@ class Handler(BaseHTTPRequestHandler):
         return "/" + "/".join(parts[2:]), {k: v[0] for k, v in parse_qs(u.query).items()}
 
     def _paths(self, qs):
-        name, size = safe_name(qs["name"]), int(qs["size"])
+        name, size, folder = safe_name(qs["name"]), int(qs["size"]), safe_dir(qs.get("dir", ""))
         if not 0 <= size <= MAX_SIZE:
             raise ValueError("bad size")
         fp = qs.get("fp", "")  # the page's fingerprint of the file's content: keeps same-name files apart
         if not re.fullmatch(r"[0-9a-f]{0,16}", fp):
             raise ValueError("bad fingerprint")
-        self.fp = fp
-        part = os.path.join(self.server.partdir, f"{name}.{size}{'.' + fp if fp else ''}.part")
-        return name, size, part, os.path.join(self.server.dest, name)
+        self.fp, self.folder = fp, folder
+        self.row = (self.client_address[0], folder, name, size)
+        final = os.path.join(self.server.dest, *folder.split("/"), name) if folder else \
+            os.path.join(self.server.dest, name)
+        if folder and os.name == "nt" and len(os.path.abspath(final)) > 240:  # room for " (2)" below 260
+            raise ValueError("this folder path is too long for Windows")
+        # the folder is part of the partial file's name: DCIM/1/a.jpg and DCIM/2/a.jpg are two uploads
+        where = ".d" + hashlib.sha256(folder.encode()).hexdigest()[:10] if folder else ""
+        part = os.path.join(self.server.partdir, f"{name}.{size}{'.' + fp if fp else ''}{where}.part")
+        return name, size, part, final
+
+    def _refuse(self, e, close=False):
+        """400 for a request _paths can't accept, saying why if it isn't just a malformed one."""
+        why = str(e) if isinstance(e, ValueError) and "invalid literal" not in str(e) else "bad request"
+        self._json({"error": why}, 400, close=close)
 
     def _already_finished(self, name, size, part):
         """This exact upload was completed earlier in this run (a late retry): where it went, or None.
         Only uploads that carry a fingerprint can be recognised; others are simply received again."""
-        fin = self.server.finished.get((name, size, self.fp)) if self.fp else None
+        fin = self.server.finished.get((self.folder, name, size, self.fp)) if self.fp else None
         if fin and not os.path.exists(part) and os.path.exists(fin) and os.path.getsize(fin) == size:
             return fin
         return None
@@ -523,6 +878,8 @@ class Handler(BaseHTTPRequestHandler):
         if os.path.exists(part + ".json"):
             os.remove(part + ".json")
         note = ""
+        into = os.path.dirname(final)
+        os.makedirs(into, exist_ok=True)
         if os.path.exists(final):
             same = False
             try:
@@ -531,16 +888,16 @@ class Handler(BaseHTTPRequestHandler):
                 pass
             if same:
                 os.remove(part)
-                self.server.finished[(name, size, self.fp)] = final
+                self.server.finished[(self.folder, name, size, self.fp)] = final
                 return "already there"
             base, ext = os.path.splitext(name)
             i = 2
-            while os.path.exists(os.path.join(self.server.dest, f"{base} ({i}){ext}")):
+            while os.path.exists(os.path.join(into, f"{base} ({i}){ext}")):
                 i += 1
-            final = os.path.join(self.server.dest, f"{base} ({i}){ext}")
+            final = os.path.join(into, f"{base} ({i}){ext}")
             note = "saved as " + os.path.basename(final)
         os.replace(part, final)
-        self.server.finished[(name, size, self.fp)] = final
+        self.server.finished[(self.folder, name, size, self.fp)] = final
         if self.server.library:
             self.server.library.add(final, size)
         say(f"complete: {final} ({size / 1e9:.2f} GB)")
@@ -566,22 +923,36 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/status":
             try:
                 name, size, part, final = self._paths(qs)
-            except (KeyError, ValueError):
-                return self._json({"error": "bad request"}, 400)
+            except (KeyError, ValueError) as e:
+                return self._refuse(e)
+            tr = self.server.transfers
+            if self.folder:  # find out now, not after the last piece, that the folder can't be made
+                try:
+                    os.makedirs(os.path.dirname(final), exist_ok=True)
+                except OSError as e:
+                    why = "could not make the folder %s: %s" % (self.folder, e.strerror or e)
+                    tr.end(self.row, "failed", why)
+                    return self._json({"error": why}, 400)
             with LOCK:
                 if self._already_finished(name, size, part):
+                    tr.end(self.row, "done")
                     return self._json({"done": True, "note": "already there"})
                 total = n_chunks(size)
                 done = load_state(part, size)
                 if size == 0 or len(done) == total and os.path.exists(part):
                     if not os.path.exists(part):
                         open(part, "wb").close()
-                    return self._json({"done": True, "note": self._finish(name, size, part, final)})
+                    note = self._finish(name, size, part, final)
+                    tr.end(self.row, "done", note)
+                    return self._json({"done": True, "note": note})
                 need = size - sum(chunk_len(size, i) for i in done)
                 free = shutil.disk_usage(self.server.dest).free
                 if need > free:
-                    return self._json({"error": "not enough space on %s: needs %.1f GB, %.1f GB free"
-                                       % (self.server.host_label, need / 1e9, free / 1e9)}, 507)
+                    why = "not enough space on %s: needs %.1f GB, %.1f GB free" % (self.server.host_label,
+                                                                                  need / 1e9, free / 1e9)
+                    tr.end(self.row, "failed", why)
+                    return self._json({"error": why}, 507)
+                tr.have(self.row, size - need)
                 missing = [i for i in range(total) if i not in done]
             return self._json({"done": False, "chunk": CHUNK, "total": total, "missing": missing})
         self.send_error(404)
@@ -605,21 +976,59 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(204)
             self.end_headers()
             return
-        if path != "/check":
+        if path == "/bye":
+            self.server.transfers.bye(self.client_address[0], qs.get("tab", ""))
+            self.close_connection = True  # whatever body came along stays unread
+            self.send_response(204)
+            self.end_headers()
+            return
+        if path == "/announce":
+            if length > 4 << 20:
+                return self._json({"error": "bad request"}, 400, close=True)
+            keys = []
+            try:
+                for folder, name, size in json.loads(self.rfile.read(length)):
+                    try:
+                        keys.append((self.client_address[0], safe_dir(folder), safe_name(name), int(size)))
+                    except ValueError:
+                        pass  # sending it will say what is wrong with it
+            except (ValueError, TypeError, AttributeError):
+                return self._json({"error": "bad request"}, 400)
+            self.server.transfers.announce(keys, qs.get("tab", ""))
+            return self._json({})
+        if path not in ("/check", "/fail"):
             return self.send_error(404)
         try:
-            safe_name(qs["name"])
-            size = int(qs["size"])
-        except (KeyError, ValueError):
-            return self._json({"error": "bad request"}, 400, close=True)
-        if not 0 <= size <= MAX_SIZE or length != min(size, SAMPLE_N * SAMPLE_L):
+            name, size, part, final = self._paths(qs)
+        except (KeyError, ValueError) as e:
+            return self._refuse(e, close=True)
+        if path == "/fail":
+            why = clean(self.rfile.read(min(length, 1000)).decode("utf-8", "replace"))
+            self.close_connection = self.close_connection or length > 1000
+            say("failed:", name, "-", why)
+            self.server.transfers.end(self.row, "failed", why)
+            return self._json({})
+        if length != min(size, SAMPLE_N * SAMPLE_L):
             return self._json({"error": "bad sample"}, 400, close=True)
         samples = self.rfile.read(length)
         if not self.server.library:
             return self._json({"dup": None})
-        dup = self.server.library.find(size, samples)
-        rel = os.path.relpath(dup, self.server.library.root) if dup else None
+        dup = None
+        try:
+            if os.path.isfile(final) and os.path.getsize(final) == size and sample_bytes(final, size) == samples:
+                dup = final
+        except OSError:
+            pass
+        # A folder should arrive complete, so its small files are sent even if a copy exists somewhere else.
+        if not dup and not (self.folder and size < SMALL):
+            dup = self.server.library.find(size, samples)
+        rel = None
         if dup:
+            try:
+                rel = os.path.relpath(dup, self.server.dest if dup == final else self.server.library.root)
+            except ValueError:  # another drive (Windows)
+                rel = os.path.basename(dup)
+            self.server.transfers.end(self.row, "skipped", rel)
             say(f"skipped (already here): {clean(qs['name'])} == {rel}")
         self._json({"dup": rel})
 
@@ -633,34 +1042,46 @@ class Handler(BaseHTTPRequestHandler):
         try:
             name, size, part, final = self._paths(qs)
             index, length = int(qs["index"]), int(self.headers["Content-Length"])
-        except (KeyError, ValueError, TypeError):
-            return self._json({"error": "bad request"}, 400, close=True)
+        except (KeyError, ValueError, TypeError) as e:
+            return self._refuse(e, close=True)
         if not 0 <= index < n_chunks(size) or length != chunk_len(size, index):
             return self._json({"error": "bad piece"}, 400, close=True)
+        tr, token = self.server.transfers, object()
         data, left = [], length          # read the whole piece first, outside the lock
         try:
             while left:
-                b = self.rfile.read(min(left, 1 << 20))
+                b = self.rfile.read1(min(left, 1 << 18))  # what has arrived so far, so progress moves on slow links
                 if not b:
                     break
                 data.append(b)
                 left -= len(b)
+                tr.piece(self.row, token, len(b))
         except OSError:
             left = -1
+        try:
+            self._store(name, size, part, final, index, length, data, left)
+        finally:
+            tr.piece(self.row, token, None)
+
+    def _store(self, name, size, part, final, index, length, data, left):
+        tr = self.server.transfers
         if left:  # connection dropped mid-piece: keep nothing from it
             self.close_connection = True
             return
         with LOCK:
             try:
                 if self._already_finished(name, size, part):
+                    tr.end(self.row, "done")
                     return self._json({"done": True, "note": "already there"})
                 done = load_state(part, size)
                 if index not in done:
                     if not os.path.exists(part):
                         free = shutil.disk_usage(self.server.dest).free
                         if size > free:
-                            return self._json({"error": "not enough space on %s: needs %.1f GB, %.1f GB free"
-                                               % (self.server.host_label, size / 1e9, free / 1e9)}, 507)
+                            why = "not enough space on %s: needs %.1f GB, %.1f GB free" % (
+                                self.server.host_label, size / 1e9, free / 1e9)
+                            tr.end(self.row, "failed", why)
+                            return self._json({"error": why}, 507)
                     with open(part, "r+b" if os.path.exists(part) else "w+b") as fh:
                         fh.seek(index * CHUNK)
                         for b in data:
@@ -680,8 +1101,13 @@ class Handler(BaseHTTPRequestHandler):
                 have = len(done)
                 all_done = have == n_chunks(size)
                 note = self._finish(name, size, part, final) if all_done else ""
+                if all_done:
+                    tr.end(self.row, "done", note)
+                else:
+                    tr.have(self.row, sum(chunk_len(size, i) for i in done))
             except OSError as e:
                 say(f"could not write {name}: {e}")
+                tr.end(self.row, "failed", "could not write: %s" % (e.strerror or e))
                 return self._json({"error": "could not write on %s: %s" % (self.server.host_label, e.strerror or e)},
                                   500)
         self._json({"done": all_done, "have_chunks": have, "note": note})
@@ -748,12 +1174,14 @@ def make_servers(binds, port, allow, dest, key, library=None, host_label=None):
     lib = Library(library) if library else None
     slots = threading.BoundedSemaphore(MAX_CONN)
     finished = {}
+    transfers = Transfers()
     servers = []
     try:
         for b in binds:  # one process for every address, so all uploads share one write lock
             srv = Server((b, port), Handler)
             srv.allow, srv.dest, srv.partdir, srv.key = nets, dest, partdir, key
             srv.library, srv.slots, srv.finished = lib, slots, finished
+            srv.transfers = transfers
             srv.host_label = host_label or socket.gethostname()
             servers.append(srv)
     except OSError:
@@ -783,6 +1211,7 @@ def main(argv=None):
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--key", default=None, help="secret part of the link (default: a new random one)")
     ap.add_argument("--name", default=None, help="name shown on the page (default: this computer's name)")
+    ap.add_argument("--events", action="store_true", help=argparse.SUPPRESS)  # progress lines for the launcher
     ap.add_argument("--version", action="version", version="dropdock " + __version__)
     a = ap.parse_args(argv)
     dest = os.path.abspath(os.path.expanduser(a.dest))
@@ -806,6 +1235,8 @@ def main(argv=None):
         print(f"URL: http://{b}:{a.port}/{key}/", flush=True)
     free = shutil.disk_usage(dest).free
     print(f"saving to {dest}  ({free / 1e9:.0f} GB free), allowed clients: {', '.join(a.allow)}", flush=True)
+    if a.events:
+        threading.Thread(target=servers[0].transfers.print_forever, daemon=True).start()
     for srv in servers[1:]:
         threading.Thread(target=srv.serve_forever, daemon=True).start()
     try:
