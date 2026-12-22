@@ -122,6 +122,25 @@ def test_a_key_that_starts_with_a_dash_works(root, tmp_path, monkeypatch):
         p.kill()
 
 
+def test_check_all_and_uncheck_all(root, tmp_path, monkeypatch):
+    L, app = make_app(root, tmp_path, monkeypatch)
+    for i in range(3):
+        app.put_row("192.0.2.%d" % i, "d%d" % i, "", i == 0)
+    calls = []
+    monkeypatch.setattr(app, "restart", lambda: calls.append("restart"))
+    monkeypatch.setattr(app, "stop", lambda: calls.append("stop"))
+    app.proc = object()
+    app.tick_all(True)
+    assert len(app.allowed()) == 3 and calls == ["restart"]    # one restart, not one per device
+    app.tick_all(True)
+    assert calls == ["restart"]
+    iid = app.rows["192.0.2.1"]
+    assert app.tree.item(iid, "image")[0] == str(app.marks["TCheckbutton", True])
+    app.tick_all(False)
+    assert app.allowed() == {} and calls == ["restart", "stop"]  # nobody left: stop without an error box
+    assert app.tree.item(iid, "image")[0] == str(app.marks["TCheckbutton", False])
+
+
 def test_arp_parsing(monkeypatch):
     from dropdock import launcher as L
     win = ("Interface: 192.168.1.20 --- 0xf\n  Internet Address      Physical Address      Type\n"

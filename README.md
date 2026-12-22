@@ -39,7 +39,7 @@ dropdock
 ```
 
 1. **Choose the folder** the files go into. The same folder is checked for files you already have, unless you pick another one or switch the check off. Your choice is remembered for the next start.
-2. **Tick the devices** that may send. The window lists the devices it finds on your local network and your Tailscale devices. If a device isn't listed, start anyway and open the link on it: the window asks whether to let it in.
+2. **Tick the devices** that may send, one by one or with **Check all**. The window lists the devices it finds on your local network and your Tailscale devices. If a device isn't listed, start anyway and open the link on it: the window asks whether to let it in.
 3. **Press Start** and open the link on the other device. You can copy it with the Copy button.
 
 **Incoming files** lists everything the other device picked, each with its own progress bar, speed and state. **Show log** switches to the server's messages.

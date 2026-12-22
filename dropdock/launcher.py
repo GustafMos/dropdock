@@ -30,16 +30,15 @@ SERVER = os.path.abspath(srv.__file__)
 WINDOWS = sys.platform == "win32"
 NOWIN = 0x08000000 if WINDOWS else 0  # CREATE_NO_WINDOW
 TAILNET = ipaddress.ip_network("100.64.0.0/10")
-BOX, CHECK = "\u2610", "\u2611"
 MAC = sys.platform == "darwin"
 CHANGED = "Changed, restarting..."
 HALTED = "stopped here, continues when you start again"
 
 # The window's colours, for light and dark systems.
-LIGHT = {"bg": "#eef2ef", "card": "#ffffff", "field": "#ffffff", "button": "#f0f4f1", "line": "#cfd8d1",
+LIGHT = {"bg": "#eef2ef", "card": "#ffffff", "field": "#ffffff", "button": "#f0f4f1", "line": "#cfd8d1", "tick": "#e3f2e7",
          "bar": "#e1e8e3", "text": "#17201a", "hint": "#5d6a61", "accent": "#1f8543", "on": "#ffffff",
          "running": "#1a7339", "stopped": "#b3261e", "warn": "#96610a"}
-DARK = {"bg": "#101412", "card": "#181e1b", "field": "#101412", "button": "#26302a", "line": "#38443d",
+DARK = {"bg": "#101412", "card": "#181e1b", "field": "#101412", "button": "#26302a", "line": "#38443d", "tick": "#20332a",
         "bar": "#2a332e", "text": "#edf2ee", "hint": "#98a49c", "accent": "#56c271", "on": "#07210f",
         "running": "#6fd488", "stopped": "#ff8078", "warn": "#e8b04f"}
 
@@ -299,6 +298,48 @@ def open_folder(path):
         messagebox.showerror(APP, "Could not open the folder:\n%s" % e)
 
 
+def mark_image(root, size, fg, on, round_=False):
+    """A check box (or a round option button) as a picture, `size` pixels wide. The system's own marks can't be
+    made bigger and hardly differ between ticked and not."""
+    def rgb(c):
+        return [int(c[i:i + 2], 16) for i in (1, 3, 5)]
+
+    def segment(x, y, ax, ay, bx, by):  # distance from a point to a line
+        dx, dy = bx - ax, by - ay
+        k = max(0.0, min(1.0, ((x - ax) * dx + (y - ay) * dy) / (dx * dx + dy * dy)))
+        return ((x - ax - k * dx) ** 2 + (y - ay - k * dy) ** 2) ** 0.5
+
+    def cover(d):  # how much of a pixel lies inside a shape whose edge is d pixels away
+        return max(0.0, min(1.0, 0.5 - d))
+    back, edge = rgb(fg["card"]), rgb(fg["accent"] if on else fg["hint"])
+    inside, mark = rgb(fg["accent"] if on else fg["field"]), rgb(fg["on"])
+    half, line = size / 2, max(1.5, size / 11)
+    corner = half if round_ else size / 5
+    img = tk.PhotoImage(master=root, width=size, height=size)
+    for py in range(size):
+        for px in range(size):
+            x, y = px + 0.5, py + 0.5
+            qx, qy = max(abs(x - half) - half + corner, 0), max(abs(y - half) - half + corner, 0)
+            d = (qx * qx + qy * qy) ** 0.5 - corner if qx or qy else -corner
+            d = max(d, abs(x - half) - half, abs(y - half) - half)
+            whole = cover(d)
+            if not whole:
+                continue  # stays transparent
+            if on and round_:
+                m = cover(((x - half) ** 2 + (y - half) ** 2) ** 0.5 - size * 0.2)
+            elif on:
+                s = size
+                m = cover(min(segment(x, y, .24 * s, .53 * s, .43 * s, .71 * s),
+                              segment(x, y, .43 * s, .71 * s, .77 * s, .31 * s)) - size * 0.075)
+            else:
+                m = 0.0
+            fill = cover(d + line)
+            c = [round(b + (e + (i + (k - i) * m - e) * fill - b) * whole)
+                 for b, e, i, k in zip(back, edge, inside, mark)]
+            img.put("#%02x%02x%02x" % tuple(c), (px, py))
+    return img
+
+
 class Bar(tk.Canvas):
     """A plain progress bar."""
 
@@ -523,15 +564,20 @@ class App:
 
         # -- devices
         f = self.card(left, "Who may send?", expand=True)
+        row = ttk.Frame(f, style="Card.TFrame")
+        row.grid(row=0, column=1, columnspan=2, sticky="e", pady=(0, px(8)))
+        ttk.Button(row, text="Check all", command=lambda: self.tick_all(True)).pack(side="left")
+        ttk.Button(row, text="Uncheck all", command=lambda: self.tick_all(False)).pack(side="left", padx=(px(6), 0))
         cols = ("allow", "name", "ip", "where")
         box = ttk.Frame(f, style="Card.TFrame")
         box.grid(row=1, column=0, columnspan=3, sticky="nsew")
-        self.tree = ttk.Treeview(box, columns=cols, show="headings", height=4, selectmode="none")
-        for c, t, wd in zip(cols, ("", "Name", "Address", "Network"), (34, 100, 112, 50)):
+        self.tree = ttk.Treeview(box, columns=cols, displaycolumns=cols[1:], show="tree headings", height=4,
+                                 selectmode="none")
+        self.tree.column("#0", width=px(50), minwidth=px(50), stretch=False)  # the check mark
+        for c, t, wd in zip(cols[1:], ("Name", "Address", "Network"), (100, 112, 50)):
             self.tree.heading(c, text=t, anchor="w")
-            self.tree.column(c, width=px(wd), minwidth=px(34), anchor="center" if c == "allow" else "w",
-                             stretch=c in ("name", "where"))
-        self.tree.bind("<Button-1>", self.toggle)
+            self.tree.column(c, width=px(wd), minwidth=px(34), stretch=c != "ip")
+        self.tree.tag_configure("on", background=self.fg["tick"])
         sb = ttk.Scrollbar(box, orient="vertical", command=self.tree.yview)
         sb.pack(side="right", fill="y")
         self.tree.pack(side="left", fill="both", expand=True)
@@ -553,7 +599,7 @@ class App:
                         text="Any device on my local network").grid(row=4, column=0, columnspan=4, sticky="w",
                                                                     pady=(px(8), 0))
         ttk.Label(f, text="%s. They still need the link." % ", ".join(self.lans or ["None found"]),
-                  style="Hint.TLabel").grid(row=5, column=0, columnspan=4, sticky="w", padx=(px(22), 0))
+                  style="Hint.TLabel").grid(row=5, column=0, columnspan=4, sticky="w", padx=(px(31), 0))
         f.columnconfigure(0, weight=1)
         f.rowconfigure(1, weight=1)
         self.rows = {}
@@ -642,15 +688,23 @@ class App:
                      lightcolor=fg["accent"], darkcolor=fg["accent"], font=self.fonts["bold"],
                      padding=(px(16), px(7)))
         st.map("Go.TButton", background=[("active", fg["running"])])
+        size = px(20)
+        self.marks = {(kind, on): mark_image(self.root, size, fg, on, kind == "TRadiobutton")
+                      for kind in ("TCheckbutton", "TRadiobutton") for on in (False, True)}
         for s in ("TCheckbutton", "TRadiobutton"):
-            st.configure("Card." + s, background=fg["card"], indicatorbackground=fg["field"],
-                         indicatorforeground=fg["on"], upperbordercolor=fg["hint"], lowerbordercolor=fg["hint"],
-                         indicatorsize=px(12), padding=px(2))
-            st.map("Card." + s, background=[("active", fg["card"])],
-                   indicatorbackground=[("selected", fg["accent"])])
+            name = "Card." + s
+            if name + ".mark" not in st.element_names():
+                st.element_create(name + ".mark", "image", self.marks[s, False], ("selected", self.marks[s, True]),
+                                  width=size + px(8), sticky="w")
+            st.layout(name, [("Checkbutton.padding", {"sticky": "nswe", "children": [
+                (name + ".mark", {"side": "left", "sticky": ""}),
+                ("Checkbutton.focus", {"side": "left", "sticky": "w", "children": [
+                    ("Checkbutton.label", {"sticky": "nswe"})]})]})])
+            st.configure(name, background=fg["card"], padding=px(3))
+            st.map(name, background=[("active", fg["card"])])
         st.configure("Treeview", background=fg["card"], fieldbackground=fg["card"], foreground=fg["text"],
                      bordercolor=fg["card"], lightcolor=fg["card"], borderwidth=0,
-                     rowheight=base.metrics("linespace") + px(9))
+                     rowheight=max(base.metrics("linespace") + px(9), size + px(10)))
         st.configure("Treeview.Heading", background=fg["card"], foreground=fg["hint"], relief="flat",
                      bordercolor=fg["card"], lightcolor=fg["card"], darkcolor=fg["card"], font=self.fonts["small"])
         st.map("Treeview.Heading", background=[("active", fg["card"])])
@@ -768,22 +822,38 @@ class App:
             if where:
                 self.tree.set(iid, "where", where)
             if allowed is not None:
-                self.tree.set(iid, "allow", CHECK if allowed else BOX)
+                self.tick(iid, allowed)
             return
-        self.rows[ip] = self.tree.insert("", "end", values=(CHECK if allowed else BOX, name, ip, where))
+        self.rows[ip] = self.tree.insert("", "end", values=("", name, ip, where))
+        self.tick(self.rows[ip], allowed)
+
+    def tick(self, iid, on):
+        self.tree.set(iid, "allow", "yes" if on else "")
+        self.tree.item(iid, image=self.marks["TCheckbutton", bool(on)], tags=("on",) if on else ())
+
+    def tick_all(self, on):
+        rows = [i for i in self.tree.get_children() if bool(self.tree.set(i, "allow")) != on]
+        for iid in rows:
+            self.tick(iid, on)
+        if rows:
+            self.changed()
 
     def allowed(self):
         return {self.tree.set(i, "ip"): (self.tree.set(i, "name"), self.tree.set(i, "where"))
-                for i in self.tree.get_children() if self.tree.set(i, "allow") == CHECK}
+                for i in self.tree.get_children() if self.tree.set(i, "allow")}
 
     def toggle(self, ev):
         iid = self.tree.identify_row(ev.y)
         if iid:
-            self.tree.set(iid, "allow", BOX if self.tree.set(iid, "allow") == CHECK else CHECK)
+            self.tick(iid, not self.tree.set(iid, "allow"))
             self.changed()
 
     def changed(self):
-        if self.proc:
+        if self.proc and not (self.allowed() or self.whole.get() and self.lans):
+            self.stop()
+            self.settings()
+            self.status.configure(text="Nobody may send now, so receiving has stopped. Tick a device and press Start.")
+        elif self.proc:
             self.status.configure(text=CHANGED)
             self.restart()
 
