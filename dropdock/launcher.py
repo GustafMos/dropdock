@@ -12,6 +12,7 @@ import re
 import secrets
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -198,6 +199,43 @@ def netbios_sweep(net, wait=2.0):
     return names
 
 
+def ping_packet(seq):
+    """An ICMP echo request."""
+    body = struct.pack("!HH", 0x1337, seq) + b"dropdock"
+    total = sum(struct.unpack("!6H", body)) + 0x0800
+    total = (total >> 16) + (total & 0xffff)
+    total += total >> 16
+    return struct.pack("!BBH", 8, 0, ~total & 0xffff) + body
+
+
+def ping_sweep(net, wait=1.5, rounds=2):
+    """Ping every address in `net` and return those that answer. For Macs: recent macOS gives apps an empty
+    `arp` table, but lets them ping without being root."""
+    found = set()
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_ICMP)
+    except OSError:
+        return found
+    with s:
+        s.settimeout(0.2)
+        for seq in range(rounds):  # sleeping phones often miss the first one
+            for host in net.hosts():
+                if str(host) not in found:
+                    try:
+                        s.sendto(ping_packet(seq), (str(host), 0))
+                    except OSError:
+                        pass
+            end = time.time() + wait
+            while time.time() < end:
+                try:
+                    found.add(s.recvfrom(2048)[1][0])
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+    return found
+
+
 def arp_neighbours(own_ip):
     """Addresses this computer has recently talked to (the sweep above fills this table)."""
     out = run(["arp", "-a", "-N", own_ip] if WINDOWS else ["arp", "-an"])
@@ -249,8 +287,11 @@ def discover(own):
         if label != "local network":
             continue
         net = lan_of(ip)
+        # ping first: a Mac holds back only the newest packet for an address it doesn't know yet, so pinging at
+        # the same time would swallow the name queries, and Windows PCs often answer only those
+        pinged = ping_sweep(net) if MAC else set()
         names = netbios_sweep(net)
-        for n in set(arp_neighbours(ip)) | set(names):
+        for n in set(arp_neighbours(ip)) | set(names) | pinged:
             a = ipaddress.ip_address(n)
             if a in net and n != ip and a != net.broadcast_address and a != net.network_address:
                 found[n] = names.get(n, "")
@@ -513,6 +554,7 @@ class App:
     def __init__(self, root, scan=True):
         self.root, self.cfg = root, load_cfg()
         self.proc, self.q, self.asked, self.closing = None, queue.Queue(), set(), False
+        self.retries = 12  # scans that may still follow by themselves when a Mac finds nothing
         self.own = local_addresses()
         self.fg = DARK if mac_dark(root) or windows_dark() else LIGHT
         self.scale = max(1.0, root.winfo_fpixels("1i") / 96)
@@ -574,7 +616,7 @@ class App:
         self.tree = ttk.Treeview(box, columns=cols, displaycolumns=cols[1:], show="tree headings", height=4,
                                  selectmode="none")
         self.tree.column("#0", width=px(50), minwidth=px(50), stretch=False)  # the check mark
-        for c, t, wd in zip(cols[1:], ("Name", "Address", "Network"), (100, 112, 50)):
+        for c, t, wd in zip(cols[1:], ("Name", "Address", "Network"), (88, 112, 62)):
             self.tree.heading(c, text=t, anchor="w")
             self.tree.column(c, width=px(wd), minwidth=px(34), stretch=c != "ip")
         self.tree.bind("<Button-1>", self.toggle)
@@ -877,9 +919,10 @@ class App:
             self.changed()
 
     # -- discovery
-    def scan(self):
+    def scan(self, quiet=False):
         self.scan_btn.configure(state="disabled")
-        self.status.configure(text="Looking for devices on the network...")
+        if not quiet:
+            self.status.configure(text="Looking for devices on the network...")
 
         def work():
             try:
@@ -1010,9 +1053,17 @@ class App:
                     for ip, name, where in msg[1]:
                         self.put_row(ip, name, where)
                     n = sum(1 for r in msg[1] if r[2] == "local network")
-                    self.status.configure(text="Found %d device(s) on the local network. Click a row to tick it. "
-                                               "Don't see the device? Open the link on it anyway - this window "
-                                               "will ask." % n)
+                    if MAC and not n:  # most likely macOS is still asking whether dropdock may use the network
+                        self.status.configure(text="No devices found. If macOS asks, let dropdock find devices, or "
+                                                   "allow it in System Settings > Privacy & Security > Local "
+                                                   "Network. You can also open the link on the device anyway.")
+                        if self.retries:
+                            self.retries -= 1
+                            self.root.after(5000, lambda: self.scan(quiet=True))
+                    else:
+                        self.status.configure(text="Found %d device(s) on the local network. Click a row to tick it. "
+                                                   "Don't see the device? Open the link on it anyway - this window "
+                                                   "will ask." % n)
                     self.scan_btn.configure(state="normal")
                 elif msg[0] == "line":
                     line, proc = msg[1], msg[2]

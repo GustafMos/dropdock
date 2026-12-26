@@ -56,6 +56,9 @@ jobs:
           pyinstaller --noconfirm --clean --windowed --name dropdock --paths .
           --osx-bundle-identifier com.gustafmos.dropdock
           packaging/entry.py
+      - name: Finish the Mac app
+        if: runner.os == 'macOS'
+        run: sh packaging/mac-finish.sh dist/dropdock.app "$V"
       - name: Smoke test
         run: |
           case "${{ matrix.target }}" in

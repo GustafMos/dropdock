@@ -164,6 +164,51 @@ def test_arp_parsing(monkeypatch):
     assert L.arp_neighbours("192.168.1.20") == ["192.168.1.1"]
 
 
+def test_mac_finds_devices_by_ping_when_arp_is_empty(monkeypatch):
+    from dropdock import launcher as L
+    monkeypatch.setattr(L, "MAC", True)
+    monkeypatch.setattr(L, "run", lambda cmd, timeout=10: "")
+    monkeypatch.setattr(L, "netbios_sweep", lambda net: {"192.168.1.9": "PC"})
+    monkeypatch.setattr(L, "ping_sweep", lambda net: {"192.168.1.1", "192.168.1.20", "192.168.1.255"})
+    monkeypatch.setattr(L, "reverse_name", lambda ip: "router")
+    monkeypatch.setattr(L, "tailscale_peers", lambda: [])
+    assert L.discover([("192.168.1.20", "local network")]) == [
+        ("192.168.1.1", "router", "local network"), ("192.168.1.9", "PC", "local network")]
+
+
+def test_ping_packet_has_a_valid_checksum():
+    import struct
+    from dropdock import launcher as L
+    for seq in (0, 1, 65535):
+        total = sum(struct.unpack("!8H", L.ping_packet(seq)))
+        while total >> 16:
+            total = (total >> 16) + (total & 0xffff)
+        assert total == 0xffff
+
+
+def test_mac_scan_that_finds_nothing_names_the_permission_and_repeats(root, tmp_path, monkeypatch):
+    from dropdock import launcher as L
+    monkeypatch.setattr(L, "CFG", str(tmp_path / "launcher.json"))
+    monkeypatch.setattr(L, "local_addresses", lambda: [("192.168.1.20", "local network")])
+    monkeypatch.setattr(L, "MAC", True)
+    app = L.App(root, scan=False)
+    later, scans = [], []
+    monkeypatch.setattr(app.root, "after", lambda ms, fn=None, *a: later.append((ms, fn)))
+    monkeypatch.setattr(app, "scan", lambda quiet=False: scans.append(quiet))
+    app.q.put(("scan", []))
+    app.pump()
+    assert "Local Network" in app.status.cget("text")
+    [fn for ms, fn in later if ms == 5000][0]()
+    assert scans == [True]
+    app.retries, later[:] = 0, []
+    app.q.put(("scan", []))
+    app.pump()
+    assert not [ms for ms, fn in later if ms == 5000]
+    app.q.put(("scan", [("192.168.1.1", "router", "local network")]))
+    app.pump()
+    assert app.status.cget("text").startswith("Found 1 device(s)")
+
+
 def test_old_mac_tk_is_refused_before_a_window_opens(monkeypatch, capsys):
     from dropdock import launcher as L
     monkeypatch.setattr(L, "MAC", True)
